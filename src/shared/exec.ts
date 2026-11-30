@@ -29,6 +29,7 @@ export interface ExecPayload {
    * canonical JSON only when true, so payloads without it keep their hash.
    */
   autonomous?: boolean;
+  provision?: { username: string; level: 'n1' | 'n2' };
   sha256: string;
 }
 
@@ -91,6 +92,7 @@ const KEYS = [
   'backupName',
   'changeLog',
   'autonomous',
+  'provision',
   'sha256',
 ];
 const HEX32 = /^[0-9a-f]{32}$/i;
@@ -118,6 +120,9 @@ export function canonicalExec(p: ExecPayload): string {
     changeLog: p.changeLog ? { kind: p.changeLog.kind, line: p.changeLog.line } : null,
     // Appended last and only when true: ST-F payloads keep their sha256.
     ...(p.autonomous === true ? { autonomous: true } : {}),
+    ...(p.provision
+      ? { provision: { username: p.provision.username, level: p.provision.level } }
+      : {}),
   });
 }
 
@@ -187,6 +192,19 @@ export function parseExecPayload(
     throw new ExecPayloadError('Invalid exec kind');
   }
   const kind = v.kind;
+  let provision: ExecPayload['provision'];
+  if (v.provision !== undefined) {
+    const p = v.provision as Record<string, unknown> | null;
+    if (
+      kind !== 'rotate' || !p || typeof p !== 'object' || Array.isArray(p) ||
+      Object.keys(p).some((k) => k !== 'username' && k !== 'level') ||
+      (p.level !== 'n1' && p.level !== 'n2') || p.username !== 'mns-support-' + p.level
+    ) {
+      throw new ExecPayloadError('Invalid exec provision');
+    }
+    provision = { username: p.username as string, level: p.level };
+  }
+
   if (kind === 'rotate' && !ROTATABLE.includes(dialect)) {
     // No rotation template exists for the other dialects: refuse, never approximate.
     throw new ExecPayloadError('Invalid exec kind');
@@ -287,6 +305,7 @@ export function parseExecPayload(
     backupName,
     changeLog,
     ...(v.autonomous === true ? { autonomous: true } : {}),
+    ...(provision ? { provision } : {}),
     sha256: v.sha256,
   };
   if (execSha256(payload) !== v.sha256) throw new ExecPayloadError('EXEC_PAYLOAD_MISMATCH');

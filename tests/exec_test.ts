@@ -14,7 +14,7 @@ import { fitResult, planExec } from '../src/worker/exec.ts';
 import { deadlineExceeded } from '../src/worker/exec_policy.ts';
 import { loadRules } from '../src/worker/rules.ts';
 import { Redactor } from '../src/worker/redaction.ts';
-import { validExecResult } from '../src/shared/exec.ts';
+import { parseExecPayload, validExecResult } from '../src/shared/exec.ts';
 import type { SessionDeps } from '../src/controller/session.ts';
 import { assert, assertEquals, assertNotIncludes, assertThrows } from './assert.ts';
 import { ASSIGNMENT } from './fixtures.ts';
@@ -46,6 +46,7 @@ function payloadOf(connectionUUID: string, options: Options): ExecPayload {
     backupName: options.backupName ?? null,
     changeLog: options.changeLog ?? null,
     ...(options.autonomous ? { autonomous: true } : {}),
+    ...(options.provision ? { provision: options.provision } : {}),
     sha256: '',
   };
   return { ...base, sha256: execSha256(base) };
@@ -1881,5 +1882,157 @@ Deno.test({
       twice.calls.filter((c) => c.startsWith('credential')),
       ['credential:new', 'credential:new:unused', 'credential:new', 'credential:new:unused'],
     );
+  },
+});
+
+Deno.test('exec provision: strict username, level and kind validation', () => {
+  const id = crypto.randomUUID();
+  const parse = (provision: unknown, kind = 'rotate') => () =>
+    parseExecPayload(
+      { ...payloadOf(id, rotate('routeros')), provision, kind },
+      'routeros',
+      id,
+    );
+  const payload = payloadOf(
+    id,
+    rotate('routeros', {
+      provision: { username: 'mns-support-n1', level: 'n1' },
+    }),
+  );
+  assertEquals(parseExecPayload(payload, 'routeros', id).provision, payload.provision);
+  assertThrows(() =>
+    parseExecPayload(
+      {
+        ...payload,
+        provision: { username: 'mns-support-n2', level: 'n2' },
+      },
+      'routeros',
+      id,
+    ), /EXEC_PAYLOAD_MISMATCH/);
+  for (
+    const value of [
+      null,
+      [],
+      {},
+      { username: 'admin', level: 'n1' },
+      { username: 'mns-support-n1', level: 'n2' },
+      { username: 'mns-support-n3', level: 'n3' },
+      { username: 'mns-support-n1', level: 'n1', extra: true },
+    ]
+  ) assertThrows(parse(value), /Invalid exec provision/);
+  assertThrows(
+    parse({ username: 'mns-support-n1', level: 'n1' }, 'read'),
+    /Invalid exec provision/,
+  );
+});
+
+for (const dialect of ['routeros', 'vrp'] as const) {
+  for (const level of ['n1', 'n2'] as const) {
+    for (const rejected of [false, true]) {
+      Deno.test({
+        name: `exec provision ${dialect} ${level}: ${
+          rejected ? 'rollback' : 'commit'
+        } after fresh login`,
+        sanitizeOps: false,
+        sanitizeResources: false,
+        fn: async () => {
+          const username = 'mns-support-' + level;
+          const r = await run(dialect, rotate(dialect, { provision: { username, level } }), {
+            level: 'n3',
+            rejectNewPassword: rejected,
+            loginAddress: '192.0.2.0/24',
+            unwrap: credentials({ username, password: NEW_PASSWORD }),
+          });
+          assertEquals(r.result.status, rejected ? 'rolled_back' : 'applied');
+          assertEquals(r.result.credentialActive, rejected ? 'current' : 'new');
+          assertEquals(r.device.password, PASSWORD);
+          assert(r.device.logins.some((l) => l.username === username && l.ok === !rejected));
+          assertEquals(r.device.levelUsers.has(username), !rejected);
+          const lines = r.device.shellLines.join('\n');
+          if (dialect === 'routeros') {
+            assert(lines.includes('address="192.0.2.0/24"'));
+            assertEquals(lines.includes('/user group add name=mns-support-n2'), level === 'n2');
+            assert(lines.includes('group=' + (level === 'n1' ? 'read' : 'mns-support-n2')));
+            assert(r.device.events.includes(rejected ? 'reverted' : 'released'));
+            if (!rejected) assert(r.device.execs.includes('/system identity print'));
+          } else {
+            assert(!lines.includes('schedule reboot'));
+            assert(
+              lines.includes(`local-user ${username} privilege level ${level === 'n1' ? 1 : 2}`),
+            );
+            assert(lines.includes(`ssh user ${username} service-type stelnet`));
+            if (rejected) {
+              assert(lines.includes(`undo local-user ${username}`));
+              assert(lines.includes(`undo ssh user ${username}`));
+            } else {
+              assert(lines.includes('display version'));
+              assert(r.device.events.includes('save:save'));
+            }
+          }
+          assertNotIncludes(JSON.stringify(r.result) + r.logs.join(''), NEW_PASSWORD);
+        },
+      });
+    }
+  }
+}
+
+Deno.test({
+  name: 'exec provision RouterOS: existing user updated, empty login address omitted',
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const username = 'mns-support-n1';
+    const r = await run('routeros', rotate('routeros', { provision: { username, level: 'n1' } }), {
+      level: 'n3',
+      levelUsers: [[username, 'old-level-password']],
+      unwrap: credentials({ username, password: NEW_PASSWORD }),
+    });
+    assertEquals(r.result.status, 'applied');
+    assertEquals(r.device.levelUsers.get(username), NEW_PASSWORD);
+    const step = r.device.shellLines.find((line) => line.includes('/user add name='))!;
+    assert(step.includes('else={/user set [find name="' + username + '"]'));
+    assertNotIncludes(step, ' address=');
+    noSecret(r.result, r.logs);
+  },
+});
+
+for (const undoFails of [false, true]) {
+  Deno.test({
+    name: `exec provision VRP: failed save, undo ${undoFails ? 'uncertain' : 'confirmed'}`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const username = 'mns-support-n2';
+      const r = await run('vrp', rotate('vrp', { provision: { username, level: 'n2' } }), {
+        level: 'n3',
+        failSave: true,
+        failProvisionUndo: undoFails,
+        unwrap: credentials({ username, password: NEW_PASSWORD }),
+      });
+      assertEquals(r.result.status, undoFails ? 'failed' : 'rolled_back');
+      assertEquals(r.result.credentialActive, undoFails ? 'unknown' : 'current');
+      assertEquals(r.result.error?.code, 'SAVE_FAILED');
+      assertEquals(r.device.scheduledReboot, false);
+      assert(r.device.shellLines.includes('undo ssh user ' + username));
+      noSecret(r.result, r.logs);
+    },
+  });
+}
+
+Deno.test({
+  name: 'exec provision Linux: unsupported before connecting',
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const r = await run(
+      'linux',
+      rotate('linux', {
+        provision: { username: 'mns-support-n1', level: 'n1' },
+      }),
+      { level: 'n3' },
+    );
+    assertEquals(r.result.error?.code, 'ROTATION_UNSUPPORTED');
+    assertEquals(r.device.connections, 0);
+    assertEquals(r.result.credentialActive, 'unknown');
   },
 });
