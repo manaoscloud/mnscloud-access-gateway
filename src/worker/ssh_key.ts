@@ -70,7 +70,7 @@ function fixedScalar(mpint: Uint8Array, size: number): Uint8Array | null {
 
 function pem(label: string, body: Uint8Array): string {
   let binary = '';
-  for (const byte of body) binary += String.fromCharCode(byte);
+  for (const byte of body) binary += String.fromCodePoint(byte);
   const lines = btoa(binary).match(/.{1,64}/g) ?? [];
   return `-----BEGIN ${label}-----\n${lines.join('\n')}\n-----END ${label}-----\n`;
 }
@@ -85,7 +85,7 @@ export function ecdsaOpenSshToSec1(key: string): string | null {
       /\s+/g,
       '',
     );
-    blob = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    blob = Uint8Array.from(atob(b64), (c) => c.codePointAt(0) ?? 0);
   } catch {
     return null;
   }
@@ -93,12 +93,16 @@ export function ecdsaOpenSshToSec1(key: string): string | null {
     const head = new TextDecoder().decode(blob.subarray(0, MAGIC.length));
     if (head !== MAGIC) return null;
     const r = new Reader(blob.subarray(MAGIC.length));
-    if (r.text() !== 'none' || r.text() !== 'none') return null; // cipher, kdf: encrypted keys stay
+    const cipher = r.text();
+    const kdf = r.text();
+    if (cipher !== 'none' || kdf !== 'none') return null; // encrypted keys stay as they are
     r.bytes(); // kdf options
     if (r.u32() !== 1) return null;
     r.bytes(); // public key blob
     const p = new Reader(r.bytes());
-    if (p.u32() !== p.u32()) return null; // check ints
+    const check1 = p.u32();
+    const check2 = p.u32();
+    if (check1 !== check2) return null; // equal check ints = decrypted correctly
     const type = p.text();
     if (!type.startsWith('ecdsa-sha2-')) return null;
     const curveName = p.text();
