@@ -1,4 +1,5 @@
 // deno-lint-ignore-file no-explicit-any
+// @ts-types="../src/types/ssh2.d.ts"
 import ssh2 from 'ssh2';
 import { assert, assertEquals } from './assert.ts';
 import { ecdsaOpenSshToSec1, sshSigningKey } from '../src/worker/ssh_key.ts';
