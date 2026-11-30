@@ -21,6 +21,8 @@ export class Screen {
   #grid: Grid;
   #primary: Grid | null = null;
   #faint = false;
+  #dim = false;
+  #grayFg = false;
   #state: 'text' | 'escape' | 'intermediate' | 'csi' | 'string' | 'stringEscape' = 'text';
   #sequence = '';
   #overflow = false;
@@ -268,15 +270,23 @@ export class Screen {
       }
       case 'm':
         for (let i = 0; i < p.length; i++) {
-          if ([0, 22, 39].includes(p[i])) this.#faint = false;
-          else if (p[i] === 2 || p[i] === 90) this.#faint = true;
-          else if (p[i] === 38 || p[i] === 48) {
+          const v = p[i];
+          if (v === 0) this.#dim = this.#grayFg = false;
+          else if (v === 2) this.#dim = true;
+          else if (v === 22) this.#dim = false;
+          else if (v === 90) this.#grayFg = true;
+          else if (v === 39 || (v >= 30 && v <= 37) || (v >= 91 && v <= 97)) this.#grayFg = false;
+          else if (v === 38 || v === 48) {
             if (p[i + 1] === 5) {
-              if (p[i] === 38) this.#faint = p[i + 2] === 8;
+              if (v === 38) this.#grayFg = p[i + 2] === 8;
               i += 2;
-            } else if (p[i + 1] === 2) i += 4;
+            } else if (p[i + 1] === 2) {
+              if (v === 38) this.#grayFg = false;
+              i += 4;
+            }
           }
         }
+        this.#faint = this.#dim || this.#grayFg;
         break;
     }
   }

@@ -120,12 +120,14 @@ Deno.test('gate: arrows, Tab and history taint the line (unknown -> write_risky,
     h.gate.close();
   }
   const n3 = harness('linux', 'n3');
+  // Without a trusted echo, arrows still taint; the cursor model inserts at the cursor, so the
+  // line is 'rm -rf /ls' and keeps its stricter class.
   n3.gate.input('ls\x1b[D\x1b[Drm -rf /\r');
   const verdict = n3.controls.find((c) => c.type === 'verdict') as Extract<
     ControlMessage,
     { type: 'verdict' }
   >;
-  assertEquals([verdict.class, verdict.unknown], ['write_risky', true]);
+  assertEquals([verdict.line, verdict.class, verdict.unknown], ['rm -rf /ls', 'destructive', true]);
   n3.gate.close();
 });
 
@@ -439,7 +441,20 @@ Deno.test('echo: tracked arrows edit at cursor without taint', () => {
   h.draw('/interface print');
   assertEquals([h.gate.line, h.gate.tainted], ['/interface print', false]);
   h.gate.input('\r');
-  assertEquals(h.events[0].verdict, 'allowed');
+  // Cursor-model edits wait for the device echo to confirm them.
+  assertEquals(h.events, []);
+  h.advance(150);
+  assertEquals([h.events[0].line, h.events[0].verdict], ['/interface print', 'allowed']);
+  h.gate.close();
+});
+
+Deno.test('echo: cursor-model edits without a trusted echo taint the line', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/interface prnt\x1b[D\x1b[Di');
+  h.draw('/interface prnti');
+  h.gate.input('\r');
+  h.advance(150);
+  assertEquals([h.events[0]?.rule, h.events[0]?.unknown], ['echo-mismatch', true]);
   h.gate.close();
 });
 

@@ -66,8 +66,13 @@ Deno.test('screen: split alternate screen preserves the primary grid', () => {
 });
 
 Deno.test('screen: faint applies to cells until reset; OSC is safely ignored', () => {
-  for (const sgr of ['2', '90', '38;5;8']) {
-    for (const reset of ['0', '22', '39']) {
+  const resets: Record<string, string[]> = {
+    '2': ['0', '22'],
+    '90': ['0', '39', '31'],
+    '38;5;8': ['0', '39', '38;5;2'],
+  };
+  for (const sgr of Object.keys(resets)) {
+    for (const reset of resets[sgr]) {
       const s = new Screen(20, 2);
       s.feed(`\x1b[${sgr}mghost\x1b[${reset}m normal`);
       assertEquals(s.logicalLine(0).faint, true);

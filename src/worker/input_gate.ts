@@ -72,6 +72,9 @@ export class InputGate {
   #identity: string | null = null;
   #settling: { started: number; timer: number } | null = null;
   #tainted = false;
+  // Keys the cursor model followed (arrows, Home/End, Delete, Ctrl+A/E/K/W, mid-line edits). They
+  // count as clean only when a trusted device echo confirms the result; otherwise they taint.
+  #edited = false;
   #escape = '';
   #lastWasCr = false;
   #pending: Pending | null = null;
@@ -160,6 +163,7 @@ export class InputGate {
       this.#buffer = '';
       this.#cursor = 0;
       this.#tainted = false;
+      this.#edited = false;
     }
     this.#alternateScreen = next;
   }
@@ -181,6 +185,7 @@ export class InputGate {
             this.#buffer = '';
             this.#cursor = 0;
             this.#tainted = false;
+            this.#edited = false;
           } else this.#resolve('denied');
           this.sinks.toDevice('\x03');
           i += cancel + 1;
@@ -224,6 +229,13 @@ export class InputGate {
 
   #edit(key: string): boolean {
     if (this.classifier.rules.untrackable.includes(key)) return false;
+    const atEnd = this.#cursor === this.#buffer.length;
+    const handled = this.#applyEdit(key);
+    if (handled && !((key === '\x7f' || key === '\x08') && atEnd)) this.#edited = true;
+    return handled;
+  }
+
+  #applyEdit(key: string): boolean {
     const move = key.startsWith(ESC) ? /^\[(\d*)([CD])$/.exec(key.slice(1)) : null;
     if (move) {
       const n = Number(move[1]) || 1;
@@ -258,6 +270,7 @@ export class InputGate {
       this.#buffer = '';
       this.#cursor = 0;
       this.#tainted = false;
+      this.#edited = false;
       return;
     }
     if (this.#edit(ch)) return;
@@ -278,7 +291,7 @@ export class InputGate {
     if (this.classifier.rules.echoPrompt && this.#identity && !this.#alternateScreen) {
       const echo = this.#echo();
       if (
-        this.#tainted || !echo || echo.id !== this.#identity || echo.faint ||
+        this.#tainted || this.#edited || !echo || echo.id !== this.#identity || echo.faint ||
         echo.line !== this.#buffer
       ) {
         this.#settling = { started: this.#now(), timer: 0 };
@@ -286,7 +299,7 @@ export class InputGate {
         return;
       }
     }
-    this.#submit(this.#buffer, this.#tainted);
+    this.#submit(this.#buffer, this.#tainted || this.#edited);
   }
 
   #settle = () => {
@@ -310,7 +323,7 @@ export class InputGate {
         differs ? this.#buffer : undefined,
         'echo-mismatch',
       );
-    } else this.#submit(this.#buffer, this.#tainted);
+    } else this.#submit(this.#buffer, this.#tainted || this.#edited);
     const queued = this.#queue;
     this.#queue = '';
     if (queued) this.input(queued);
@@ -320,6 +333,7 @@ export class InputGate {
     this.#buffer = '';
     this.#cursor = 0;
     this.#tainted = false;
+    this.#edited = false;
     if (this.#alternateScreen && !line && !tainted) {
       this.sinks.toDevice('\r');
       return;
