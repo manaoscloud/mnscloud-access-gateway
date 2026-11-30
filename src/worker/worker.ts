@@ -433,6 +433,8 @@ function sshSession(init: WorkerInit, h: SshHelpers): Promise<Exit> {
       if (message.t === 'input') {
         lastActivity = Date.now();
         gate.input(message.d);
+      } else if (message.t === 'activity') {
+        lastActivity = Date.now();
       } else if (message.t === 'resize') {
         stream.setWindow(message.rows, message.cols, 0, 0);
         if (cast) emitCast(cast.resize(message.cols, message.rows));

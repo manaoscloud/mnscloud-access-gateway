@@ -726,15 +726,16 @@ the pinned listener certificate). The tenant route `POST /network/devices/:uuid/
 `{ connectionUUID, relayUrl, ticket, expiresAt }`. The listener answers only `edgeSources` (host
 nftables and the controller both check). Text frames only:
 
-| Direction          | Frame              | Meaning                                                                          |
-| ------------------ | ------------------ | -------------------------------------------------------------------------------- |
-| gateway -> browser | `OK`               | terminal ready (shell open)                                                      |
-| gateway -> browser | `0:<len>:<data>`   | device output, already sanitized and redacted; `len` = UTF-8 bytes of `data`     |
-| gateway -> browser | `3:<json>`         | control (below)                                                                  |
-| browser -> gateway | `0:<len>:<data>`   | keystrokes (len = UTF-8 bytes; the UTF-16 length is tolerated)                   |
-| browser -> gateway | `1:<cols>:<rows>:` | resize                                                                           |
-| browser -> gateway | `2`                | ping                                                                             |
-| browser -> gateway | `4:<json>`         | `{"type":"confirm","id":"<verdict id>","step":1}` / `{"type":"deny","id":"..."}` |
+| Direction          | Frame              | Meaning                                                                                         |
+| ------------------ | ------------------ | ----------------------------------------------------------------------------------------------- |
+| gateway -> browser | `OK`               | terminal ready (shell open)                                                                     |
+| gateway -> browser | `0:<len>:<data>`   | device output, already sanitized and redacted; `len` = UTF-8 bytes of `data`                    |
+| gateway -> browser | `3:<json>`         | control (below)                                                                                 |
+| browser -> gateway | `0:<len>:<data>`   | keystrokes (len = UTF-8 bytes; the UTF-16 length is tolerated)                                  |
+| browser -> gateway | `1:<cols>:<rows>:` | resize                                                                                          |
+| browser -> gateway | `2`                | ping                                                                                            |
+| browser -> gateway | `5`                | activity: the operator works in the same support session (AI assistant); restarts the idle time |
+| browser -> gateway | `4:<json>`         | `{"type":"confirm","id":"<verdict id>","step":1}` / `{"type":"deny","id":"..."}`                |
 
 Device output is always a `0:` frame, unlike the VPS console where output is raw: the App must
 parse `0:` for output so device text can never be read as `3:` control.
@@ -750,7 +751,7 @@ a still pending `verdict`; then live frames.
 - `operator`: the single input browser. A previous operator socket is closed with code **4410**,
   reason `replaced`, and its close does not detach or end the session.
 - `observer`: at most 4 per connection (more get `401`, or close 4429); receives output, `OK` and `state`/`notice` controls only (never verdicts or command
-  lines); every input, resize and confirm frame is ignored and its close never ends the session.
+  lines); every input, resize, activity and confirm frame is ignored and its close never ends the session.
 
 Control messages (`3:`):
 
@@ -765,7 +766,7 @@ Control messages (`3:`):
 
 `double_confirm` sends a second `verdict` with `step: 2` after the first confirmation; each confirm
 must carry the current `step`. Close codes: 4401 credential refused/unavailable, 4403 host key not
-accepted, 4408 idle/maximum duration, 4409 host key changed, 4410 operator replaced by a new attach, 4413 output limit, 4500 other failure,
+accepted, 4408 idle/maximum duration, 4409 host key changed, 4410 operator replaced by a new attach, 4413 output limit, 4504 the device stopped answering after login (SSH error or keepalive timeout, reason `device_error`), 4500 other failure,
 1000 normal; HTTP 401 before upgrade for an invalid, used or expired ticket.
 
 ## Remote access connector (tenant network path)

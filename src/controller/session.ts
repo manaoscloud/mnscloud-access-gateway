@@ -210,6 +210,7 @@ const CLOSE_REASONS: Record<string, [number, string]> = {
   auth_failed: [4401, 'The device refused the credential.'],
   credential_unavailable: [4401, 'The credential is not available.'],
   output_limit: [4413, 'Device output limit reached.'],
+  device_error: [4504, 'The device stopped answering.'],
   idle_timeout: [4408, 'Idle timeout.'],
   max_duration: [4408, 'Maximum session duration reached.'],
 };
@@ -334,7 +335,8 @@ export class Session {
       if (frame.kind === 'input') this.#worker.send({ t: 'input', d: frame.data });
       else if (frame.kind === 'resize') {
         this.#worker.send({ t: 'resize', cols: frame.cols, rows: frame.rows });
-      } else if (frame.kind === 'confirm') this.#worker.send({ t: 'confirm', m: frame.message });
+      } else if (frame.kind === 'activity') this.#worker.send({ t: 'activity' });
+      else if (frame.kind === 'confirm') this.#worker.send({ t: 'confirm', m: frame.message });
     };
     socket.onclose = () => this.#left(client);
     socket.onerror = () => this.#left(client);

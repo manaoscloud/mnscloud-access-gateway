@@ -15,6 +15,8 @@ Deno.test('framing: browser frames (VPS console format + confirm)', () => {
   assertEquals(parseBrowserFrame('1:9999:9999:'), { kind: 'resize', cols: 500, rows: 200 });
   assertEquals(parseBrowserFrame('1:0:10:'), null);
   assertEquals(parseBrowserFrame('2'), { kind: 'ping' });
+  assertEquals(parseBrowserFrame('5'), { kind: 'activity' });
+  assertEquals(parseBrowserFrame('5:x'), null);
   assertEquals(parseBrowserFrame('4:{"type":"confirm","id":"v1-abc","step":2}'), {
     kind: 'confirm',
     message: { type: 'confirm', id: 'v1-abc', step: 2 },
