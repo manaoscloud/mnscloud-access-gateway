@@ -26,6 +26,7 @@ import { connectApiSsl, RouterOsApi, RouterOsApiError } from './routeros_api.ts'
 import { winrmConsole, winrmExec, winrmTest } from './winrm_session.ts';
 import { DIALECTS, loadRules } from './rules.ts';
 import { OutputLimiter, TerminalSanitizer } from './terminal.ts';
+import { sshSigningKey } from './ssh_key.ts';
 
 // deno-lint-ignore no-explicit-any
 const { Client } = ssh2 as any;
@@ -578,7 +579,7 @@ function sshSession(init: WorkerInit, h: SshHelpers): Promise<Exit> {
             list.push({
               type: 'publickey',
               username,
-              key: received.privateKey,
+              key: sshSigningKey(received.privateKey),
               passphrase: received.passphrase,
             });
           }

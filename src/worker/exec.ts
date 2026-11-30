@@ -36,6 +36,7 @@ import { decide } from './policy.ts';
 import { type Redactor, stripAnsi } from './redaction.ts';
 import type { DialectRules } from './rules.ts';
 import { TerminalSanitizer } from './terminal.ts';
+import { sshSigningKey } from './ssh_key.ts';
 
 // deno-lint-ignore no-explicit-any
 const { Client } = ssh2 as any;
@@ -817,7 +818,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
               list.push({
                 type: 'publickey',
                 username,
-                key: received.privateKey,
+                key: sshSigningKey(received.privateKey),
                 passphrase: received.passphrase,
               });
             }
