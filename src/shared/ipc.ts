@@ -80,6 +80,7 @@ export type ControllerToWorker =
   | { t: 'hostkey_decision'; accept: boolean }
   | { t: 'input'; d: string }
   | { t: 'resize'; cols: number; rows: number }
+  | { t: 'activity' }
   | { t: 'confirm'; m: ConfirmMessage }
   | { t: 'close'; reason: string };
 

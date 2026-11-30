@@ -510,6 +510,8 @@ export function winrmConsole(h: WinrmHelpers): Promise<Exit> {
       if (message.t === 'input') {
         lastActivity = Date.now();
         gate.input(message.d);
+      } else if (message.t === 'activity') {
+        lastActivity = Date.now();
       } else if (message.t === 'resize') {
         if (cast) emitCast(cast.resize(message.cols, message.rows));
       } else if (message.t === 'confirm') {

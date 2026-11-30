@@ -70,6 +70,7 @@ export type BrowserFrame =
   | { kind: 'input'; data: string }
   | { kind: 'resize'; cols: number; rows: number }
   | { kind: 'ping' }
+  | { kind: 'activity' }
   | { kind: 'confirm'; message: ConfirmMessage };
 
 export function outputFrame(data: string): string {
@@ -84,6 +85,8 @@ export function controlFrame(message: ControlMessage): string {
 export function parseBrowserFrame(frame: string): BrowserFrame | null {
   if (typeof frame !== 'string' || frame.length > MAX_INPUT_FRAME + 16) return null;
   if (frame === '2') return { kind: 'ping' };
+  // The operator works elsewhere in the same support session (the AI assistant): idle time restarts.
+  if (frame === '5') return { kind: 'activity' };
   if (frame.startsWith('0:')) {
     const sep = frame.indexOf(':', 2);
     if (sep < 0 || !/^\d{1,6}$/.test(frame.slice(2, sep))) return null;
