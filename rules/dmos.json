@@ -1,5 +1,6 @@
 {
   "dialect": "dmos",
+  "echoPrompt": "^(?<id>[A-Za-z0-9._/:-]{1,64})(?:\\([A-Za-z0-9._ /:-]{1,40}\\))?[>#] ?",
   "description": "Datacom DmOS CLI. Only exact full-word show commands run without confirmation; abbreviations, inline help and unknown lines are write_risky (fail-closed). Command names are unverified on real firmware.",
   "syntax": "plain",
   "flags": "i",

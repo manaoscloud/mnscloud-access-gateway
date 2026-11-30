@@ -1,5 +1,6 @@
 {
   "dialect": "junos",
+  "echoPrompt": "^(?<id>[A-Za-z0-9._-]+@[A-Za-z0-9._-]+)[>#] ?",
   "description": "Juniper Junos CLI (operational and configuration mode). Only an explicit list of show commands is read; configuration dumps (`show configuration`, bare `show`, `show system login`, `| display`, `save`) are secret_read; pivots, shells and unknown lines are blocked or write_risky (fail-closed).",
   "syntax": "plain",
   "flags": "i",

@@ -48,6 +48,7 @@ export interface DialectRules {
   clearKeys: string[];
   untrackable: string[];
   cancelLine: string;
+  echoPrompt?: RegExp;
   navigationRoots: string[];
   rules: Rule[];
   redact: RedactPattern[];
@@ -69,6 +70,7 @@ interface RawFile {
   clearKeys?: string[];
   untrackable?: string[];
   cancelLine?: string;
+  echoPrompt?: string;
   navigationRoots?: string[];
   macros?: Record<string, string>;
   rules: RawRule[];
@@ -88,6 +90,12 @@ function readRaw(dialect: string): RawFile {
 
 /** Compiles one dialect, merging the rules of the dialect it extends after its own. */
 export function compileRules(raw: RawFile, base?: DialectRules): DialectRules {
+  if (raw.echoPrompt !== undefined && !raw.echoPrompt.includes('(?<id>')) {
+    throw new Error('echoPrompt must define the id group');
+  }
+  const echoPrompt = raw.echoPrompt === undefined
+    ? base?.echoPrompt
+    : new RegExp(`^(?:${raw.echoPrompt})`); // nosemgrep
   const macros = raw.macros ?? {};
   const fileFlags = raw.flags ?? '';
   const own = raw.rules.map((rule): Rule => {
@@ -116,6 +124,7 @@ export function compileRules(raw: RawFile, base?: DialectRules): DialectRules {
   });
   return {
     dialect: raw.dialect as ShellDialect,
+    echoPrompt,
     syntax: (raw.syntax as Syntax | undefined) ?? base?.syntax ?? 'plain',
     clearKeys: raw.clearKeys ?? base?.clearKeys ?? [],
     untrackable: raw.untrackable ?? base?.untrackable ?? [],

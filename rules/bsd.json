@@ -1,5 +1,6 @@
 {
   "dialect": "bsd",
+  "echoPrompt": "^(?:\\[)?(?<id>[A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?:(?::| )[^\\r\\n#$>\\]]*)?\\]?[#$>] ?",
   "description": "BSD POSIX shells (pfSense, OPNsense, FreeBSD): sh/csh syntax, each segment of a list or pipeline is classified, the strictest class wins. No systemd, no Linux-only tools. Unknown commands are write_risky (fail-closed).",
   "syntax": "posix",
   "clearKeys": [

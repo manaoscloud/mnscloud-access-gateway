@@ -4,13 +4,14 @@
 //   - writes wait for the operator to confirm the reconstructed line in the App ("4:" frame);
 //   - destructive needs two confirmations; secret_read and what the level forbids are blocked
 //     and the device line is cleared with the dialect's cancel key.
-// Input the buffer cannot follow (arrows, Tab, history, other escapes, dialect help keys) taints
-// the line: its Enter is classified as unknown -> write_risky (fail-closed).
+// Input the buffer cannot follow (Tab, history, other escapes, dialect help keys) taints
+// the line. A trusted device echo can recover it; otherwise it fails closed.
 
 import type { CommandClass, ConfirmMessage, ControlMessage } from '../shared/framing.ts';
 import type { CommandEvent, SupportLevel } from '../shared/ipc.ts';
 import type { Classifier } from './classifier.ts';
 import { blockHint, decide } from './policy.ts';
+import { Screen } from './screen.ts';
 
 const MAX_LINE = 4096;
 const MAX_QUEUE = 64 * 1024;
@@ -41,7 +42,15 @@ export interface GateSinks {
   redactLine(line: string): string;
 }
 
+export interface GateOptions {
+  screen?: Screen;
+  now?: () => number;
+  schedule?: (fn: () => void, ms: number) => number;
+  cancel?: (handle: number) => void;
+}
+
 interface Pending {
+  typed?: string;
   id: string;
   line: string;
   class: CommandClass;
@@ -49,12 +58,19 @@ interface Pending {
   rule: string | null;
   steps: 1 | 2;
   step: 1 | 2;
-  timer: ReturnType<typeof setTimeout>;
+  timer: number;
   menu: string;
 }
 
 export class InputGate {
   #buffer = '';
+  #cursor = 0;
+  #screen: Screen;
+  #now: () => number;
+  #schedule: (fn: () => void, ms: number) => number;
+  #cancel: (handle: number) => void;
+  #identity: string | null = null;
+  #settling: { started: number; timer: number } | null = null;
   #tainted = false;
   #escape = '';
   #lastWasCr = false;
@@ -70,7 +86,28 @@ export class InputGate {
     private readonly level: SupportLevel,
     private readonly sinks: GateSinks,
     private readonly verdictTimeoutSeconds = 120,
-  ) {}
+    options: GateOptions = {},
+  ) {
+    this.#now = options.now ?? Date.now;
+    this.#schedule = options.schedule ?? ((fn, ms) => setTimeout(fn, ms) as unknown as number);
+    this.#cancel = options.cancel ?? clearTimeout;
+    this.#screen = options.screen ?? new Screen(80, 24, this.#now);
+  }
+
+  resize(cols: number, rows: number) {
+    this.#screen.resize(cols, rows);
+  }
+
+  #echo() {
+    const logical = this.#screen.logicalLine(this.#screen.cursor.row);
+    const match = this.classifier.rules.echoPrompt?.exec(logical.text);
+    if (!match || match.index !== 0) return null;
+    return {
+      line: logical.text.slice(match[0].length),
+      id: match.groups?.id,
+      faint: logical.faint,
+    };
+  }
 
   /** Counts device queries (a query split across two chunks is joined by the kept tail). */
   #countQueries(data: string) {
@@ -110,12 +147,18 @@ export class InputGate {
   /** Device output hook: full-screen programs change how Enter is read. */
   observeOutput(data: string) {
     this.#countQueries(data);
-    const on = data.lastIndexOf('\x1b[?1049h'), off = data.lastIndexOf('\x1b[?1049l');
-    if (on < 0 && off < 0) return;
-    const next = on > off;
+    this.#screen.feed(data);
+    if (
+      !this.#identity && !this.#buffer && !this.#tainted && !this.#pending && !this.#settling &&
+      !this.#screen.alternateScreen
+    ) {
+      this.#identity = this.#echo()?.id ?? null;
+    }
+    const next = this.#screen.alternateScreen;
     if (this.#alternateScreen && !next) {
       // Keys typed inside the program are not part of the next shell line.
       this.#buffer = '';
+      this.#cursor = 0;
       this.#tainted = false;
     }
     this.#alternateScreen = next;
@@ -126,13 +169,19 @@ export class InputGate {
     this.#escape = '';
     let i = 0;
     while (i < data.length) {
-      if (this.#pending) {
+      if (this.#pending || this.#settling) {
         // While a verdict is open only Ctrl+C passes (it cancels the held line).
         const rest = data.slice(i);
         const cancel = rest.indexOf('\x03');
         if (cancel >= 0) {
           this.#queue = '';
-          this.#resolve('denied');
+          if (this.#settling) {
+            this.#cancel(this.#settling.timer);
+            this.#settling = null;
+            this.#buffer = '';
+            this.#cursor = 0;
+            this.#tainted = false;
+          } else this.#resolve('denied');
           this.sinks.toDevice('\x03');
           i += cancel + 1;
           continue;
@@ -154,7 +203,7 @@ export class InputGate {
           this.sinks.toDevice(sequence);
           continue;
         }
-        this.#tainted = true;
+        if (!this.#edit(sequence)) this.#tainted = true;
         this.sinks.toDevice(sequence);
         continue;
       }
@@ -173,37 +222,103 @@ export class InputGate {
     }
   }
 
+  #edit(key: string): boolean {
+    if (this.classifier.rules.untrackable.includes(key)) return false;
+    const move = key.startsWith(ESC) ? /^\[(\d*)([CD])$/.exec(key.slice(1)) : null;
+    if (move) {
+      const n = Number(move[1]) || 1;
+      this.#cursor = Math.max(
+        0,
+        Math.min(this.#buffer.length, this.#cursor + (move[2] === 'C' ? n : -n)),
+      );
+    } else if (key === '\x1bOC') this.#cursor = Math.min(this.#buffer.length, this.#cursor + 1);
+    else if (key === '\x1bOD') this.#cursor = Math.max(0, this.#cursor - 1);
+    else if (['\x01', '\x1b[H', '\x1b[1~', '\x1bOH'].includes(key)) this.#cursor = 0;
+    else if (['\x05', '\x1b[F', '\x1b[4~', '\x1bOF'].includes(key)) {
+      this.#cursor = this.#buffer.length;
+    } else if (key === '\x1b[3~') {
+      this.#buffer = this.#buffer.slice(0, this.#cursor) + this.#buffer.slice(this.#cursor + 1);
+    } else if (key === '\x0b') this.#buffer = this.#buffer.slice(0, this.#cursor);
+    else if (key === '\x17') {
+      const before = this.#buffer.slice(0, this.#cursor).replace(/\S*\s*$/, '');
+      this.#buffer = before + this.#buffer.slice(this.#cursor);
+      this.#cursor = before.length;
+    } else if (key === '\x7f' || key === '\x08') {
+      if (this.#cursor > 0) {
+        this.#buffer = this.#buffer.slice(0, this.#cursor - 1) + this.#buffer.slice(this.#cursor);
+        this.#cursor--;
+      }
+    } else return false;
+    return true;
+  }
+
   #track(ch: string) {
     const code = ch.codePointAt(0) ?? 0;
     if (this.classifier.rules.clearKeys.includes(ch)) {
       this.#buffer = '';
+      this.#cursor = 0;
       this.#tainted = false;
       return;
     }
-    if (code === 0x7f || code === 0x08) {
-      this.#buffer = this.#buffer.slice(0, -1);
-      return;
-    }
-    if (ch === '\x0c' || ch === '\x04' || ch === '\x1a') return; // clear screen, EOF, suspend
-    if (code < 0x20 || (code >= 0x80 && code < 0xa0)) {
-      this.#tainted = true;
-      return;
-    }
+    if (this.#edit(ch)) return;
     if (this.classifier.rules.untrackable.includes(ch)) {
       this.#tainted = true;
       return;
     }
-    if (this.#buffer.length >= MAX_LINE) {
+    if (ch === '\x0c' || ch === '\x04' || ch === '\x1a') return;
+    if (code < 0x20 || (code >= 0x80 && code < 0xa0) || this.#buffer.length >= MAX_LINE) {
       this.#tainted = true;
       return;
     }
-    this.#buffer += ch;
+    this.#buffer = this.#buffer.slice(0, this.#cursor) + ch + this.#buffer.slice(this.#cursor);
+    this.#cursor += ch.length;
   }
 
   #enter() {
-    const line = this.#buffer;
-    const tainted = this.#tainted;
+    if (this.classifier.rules.echoPrompt && this.#identity && !this.#alternateScreen) {
+      const echo = this.#echo();
+      if (
+        this.#tainted || !echo || echo.id !== this.#identity || echo.faint ||
+        echo.line !== this.#buffer
+      ) {
+        this.#settling = { started: this.#now(), timer: 0 };
+        this.#settle();
+        return;
+      }
+    }
+    this.#submit(this.#buffer, this.#tainted);
+  }
+
+  #settle = () => {
+    const state = this.#settling;
+    if (!state) return;
+    const quiet = this.#now() - this.#screen.lastOutputAt;
+    const elapsed = this.#now() - state.started;
+    if (quiet < 150 && elapsed < 1000) {
+      state.timer = this.#schedule(this.#settle, Math.min(150 - quiet, 1000 - elapsed));
+      return;
+    }
+    this.#settling = null;
+    const echo = this.#echo();
+    const trusted = !this.#alternateScreen && echo && echo.id === this.#identity && !echo.faint &&
+      !/^[<$]/.test(echo.line) && (echo.line !== '' || this.#buffer === '');
+    if (trusted) {
+      const differs = echo.line !== this.#buffer;
+      this.#submit(
+        echo.line,
+        !this.#tainted && differs,
+        differs ? this.#buffer : undefined,
+        'echo-mismatch',
+      );
+    } else this.#submit(this.#buffer, this.#tainted);
+    const queued = this.#queue;
+    this.#queue = '';
+    if (queued) this.input(queued);
+  };
+
+  #submit(line: string, tainted: boolean, typed?: string, mismatchRule = 'tainted-input') {
     this.#buffer = '';
+    this.#cursor = 0;
     this.#tainted = false;
     if (this.#alternateScreen && !line && !tainted) {
       this.sinks.toDevice('\r');
@@ -215,7 +330,8 @@ export class InputGate {
         classification.class !== 'destructive' && classification.class !== 'pivot'
       ? 'write_risky'
       : classification.class;
-    const rule = tainted ? 'tainted-input' : classification.rule;
+    const rule = tainted ? mismatchRule : classification.rule;
+    const shownTyped = typed === undefined ? undefined : this.sinks.redactLine(typed);
     const shown = this.sinks.redactLine(line);
     const decision = decide(this.level, commandClass);
     const id = `v${++this.#counter}-${crypto.randomUUID().slice(0, 8)}`;
@@ -232,6 +348,7 @@ export class InputGate {
         type: 'blocked',
         id,
         line: shown,
+        ...(shownTyped === undefined ? {} : { typed: shownTyped }),
         class: commandClass,
         unknown,
         hint: classification.hint ?? blockHint(this.level, commandClass, unknown),
@@ -240,6 +357,7 @@ export class InputGate {
     }
     const steps = decision === 'double_confirm' ? 2 : 1;
     this.#pending = {
+      ...(shownTyped === undefined ? {} : { typed: shownTyped }),
       id,
       line: shown,
       class: commandClass,
@@ -248,7 +366,7 @@ export class InputGate {
       steps,
       step: 1,
       menu: classification.menu,
-      timer: setTimeout(() => this.#resolve('expired'), this.verdictTimeoutSeconds * 1000),
+      timer: this.#schedule(() => this.#resolve('expired'), this.verdictTimeoutSeconds * 1000),
     };
     this.#sendVerdict();
   }
@@ -259,6 +377,7 @@ export class InputGate {
       type: 'verdict',
       id: pending.id,
       line: pending.line,
+      ...(pending.typed === undefined ? {} : { typed: pending.typed }),
       class: pending.class,
       unknown: pending.unknown,
       requires: pending.steps === 2 ? 'double_confirm' : 'confirm',
@@ -287,7 +406,7 @@ export class InputGate {
   #resolve(decision: 'confirmed' | 'denied' | 'expired') {
     const pending = this.#pending;
     if (!pending) return;
-    clearTimeout(pending.timer);
+    this.#cancel(pending.timer);
     this.#pending = null;
     this.sinks.control({ type: 'resolved', id: pending.id, decision });
     this.#emitEvent(pending.line, pending.class, pending.unknown, decision, pending.rule);
@@ -324,7 +443,10 @@ export class InputGate {
   }
 
   close() {
-    if (this.#pending) clearTimeout(this.#pending.timer);
+    if (this.#pending) this.#cancel(this.#pending.timer);
+    if (this.#settling) this.#cancel(this.#settling.timer);
+    this.#settling = null;
+    this.#queue = '';
     this.#pending = null;
   }
 }

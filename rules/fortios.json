@@ -1,5 +1,6 @@
 {
   "dialect": "fortios",
+  "echoPrompt": "^(?<id>[A-Za-z0-9._/:-]{1,64})(?: \\([A-Za-z0-9._ /:-]{1,40}\\))? ?[#$] ?",
   "description": "Fortinet FortiOS CLI. `get` commands that cannot show a secret are read; `show` and `show full-configuration` dumps are secret_read; configuration edits and execute actions need N3 or are blocked.",
   "syntax": "plain",
   "flags": "i",

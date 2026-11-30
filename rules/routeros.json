@@ -1,5 +1,6 @@
 {
   "dialect": "routeros",
+  "echoPrompt": "^\\[(?<id>[^\\]\\r\\n]+)\\] *(?<path>/[^<>\\r\\n]*?)? *(?:<SAFE> *)?> ?",
   "description": "MikroTik RouterOS 6/7 CLI. Commands are classified with the current menu path (navigation such as `/ip firewall filter` changes the context of relative commands).",
   "syntax": "routeros",
   "clearKeys": [

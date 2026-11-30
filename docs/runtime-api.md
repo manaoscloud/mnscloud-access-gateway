@@ -764,6 +764,8 @@ Control messages (`3:`):
 { "type": "notice", "code": "output_throttled", "message": "..." }
 ```
 
+`verdict` and `blocked` may include `typed` (the redacted keystroke buffer) when it differs from `line`. For dialects with an echo prompt, the gateway learns the initial prompt identity and inspects the logical line drawn by the device. Completion/history input waits for 150 ms without output (up to 1000 ms) before classification; trusted echo supplies `line`, while an untainted mismatch forces `write_risky` (preserving stricter classes), `unknown: true` and event rule `echo-mismatch`. Untrusted echo falls back to the buffer and the existing `tainted-input` rule; without a learned prompt or in the alternate screen, behavior stays synchronous.
+
 `double_confirm` sends a second `verdict` with `step: 2` after the first confirmation; each confirm
 must carry the current `step`. Close codes: 4401 credential refused/unavailable, 4403 host key not
 accepted, 4408 idle/maximum duration, 4409 host key changed, 4410 operator replaced by a new attach, 4413 output limit, 4504 the device stopped answering after login (SSH error or keepalive timeout, reason `device_error`), 4500 other failure,

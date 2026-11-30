@@ -43,6 +43,7 @@ export type ControlMessage =
     type: 'verdict';
     id: string;
     line: string;
+    typed?: string;
     class: CommandClass;
     unknown: boolean;
     requires: 'confirm' | 'double_confirm';
@@ -53,6 +54,7 @@ export type ControlMessage =
     type: 'blocked';
     id: string;
     line: string;
+    typed?: string;
     class: CommandClass;
     unknown: boolean;
     hint: string;
