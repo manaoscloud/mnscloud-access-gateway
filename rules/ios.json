@@ -1,5 +1,6 @@
 {
   "dialect": "ios",
+  "echoPrompt": "^(?<id>[A-Za-z0-9._/:-]{1,64})(?:\\([A-Za-z0-9._ /:-]{1,40}\\))?[>#] ?",
   "description": "Cisco IOS and IOS-XE CLI. Full keywords only: abbreviations, inline help (?) and unknown lines are write_risky (fail-closed); configuration dumps and anything that can show a secret are secret_read.",
   "syntax": "plain",
   "flags": "i",

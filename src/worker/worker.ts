@@ -21,6 +21,7 @@ import { parseExecPayload } from '../shared/exec.ts';
 import { Classifier } from './classifier.ts';
 import { runExec } from './exec.ts';
 import { InputGate } from './input_gate.ts';
+import { Screen } from './screen.ts';
 import { Redactor } from './redaction.ts';
 import { connectApiSsl, RouterOsApi, RouterOsApiError } from './routeros_api.ts';
 import { winrmConsole, winrmExec, winrmTest } from './winrm_session.ts';
@@ -391,17 +392,25 @@ function sshSession(init: WorkerInit, h: SshHelpers): Promise<Exit> {
       : null;
     const emitCast = (line: string) => cast && h.io.send({ t: 'cast', line });
     const classifier = new Classifier(h.rules);
-    const gate = new InputGate(classifier, init.level, {
-      toDevice: (data) => {
-        if (!stream) return;
-        h.counters.out(new TextEncoder().encode(data).length);
-        stream.write(data);
+    const gate = new InputGate(
+      classifier,
+      init.level,
+      {
+        toDevice: (data) => {
+          if (!stream) return;
+          h.counters.out(new TextEncoder().encode(data).length);
+          stream.write(data);
+        },
+        control: h.control,
+        event: (e) => h.io.send({ t: 'event', e }),
+        marker: (label) => cast && emitCast(cast.marker(label)),
+        redactLine: (line) => h.redactor.redactText(line),
       },
-      control: h.control,
-      event: (e) => h.io.send({ t: 'event', e }),
-      marker: (label) => cast && emitCast(cast.marker(label)),
-      redactLine: (line) => h.redactor.redactText(line),
-    }, init.limits.verdictTimeoutSeconds);
+      init.limits.verdictTimeoutSeconds,
+      {
+        screen: new Screen(init.terminal.cols, init.terminal.rows),
+      },
+    );
 
     const emitOutput = (text: string) => {
       if (!text) return;
@@ -436,6 +445,7 @@ function sshSession(init: WorkerInit, h: SshHelpers): Promise<Exit> {
       } else if (message.t === 'activity') {
         lastActivity = Date.now();
       } else if (message.t === 'resize') {
+        gate.resize(message.cols, message.rows);
         stream.setWindow(message.rows, message.cols, 0, 0);
         if (cast) emitCast(cast.resize(message.cols, message.rows));
       } else if (message.t === 'confirm') {

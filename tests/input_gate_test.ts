@@ -1,25 +1,31 @@
 import type { ControlMessage } from '../src/shared/framing.ts';
 import type { CommandEvent, ShellDialect, SupportLevel } from '../src/shared/ipc.ts';
 import { Classifier } from '../src/worker/classifier.ts';
-import { InputGate } from '../src/worker/input_gate.ts';
+import { type GateOptions, InputGate } from '../src/worker/input_gate.ts';
 import { Redactor } from '../src/worker/redaction.ts';
 import { loadRules } from '../src/worker/rules.ts';
 import { assert, assertEquals } from './assert.ts';
 
-function harness(dialect: ShellDialect, level: SupportLevel) {
+function harness(dialect: ShellDialect, level: SupportLevel, options: GateOptions = {}) {
   const rules = loadRules(dialect);
   const redactor = new Redactor(rules.redact);
   const sent: string[] = [];
   const controls: ControlMessage[] = [];
   const events: CommandEvent[] = [];
   const markers: string[] = [];
-  const gate = new InputGate(new Classifier(rules), level, {
-    toDevice: (d) => sent.push(d),
-    control: (m) => controls.push(m),
-    event: (e) => events.push(e),
-    marker: (m) => markers.push(m),
-    redactLine: (l) => redactor.redactText(l),
-  }, 1);
+  const gate = new InputGate(
+    new Classifier(rules),
+    level,
+    {
+      toDevice: (d) => sent.push(d),
+      control: (m) => controls.push(m),
+      event: (e) => events.push(e),
+      marker: (m) => markers.push(m),
+      redactLine: (l) => redactor.redactText(l),
+    },
+    1,
+    options,
+  );
   return { gate, sent, controls, events, markers, device: () => sent.join('') };
 }
 
@@ -114,12 +120,14 @@ Deno.test('gate: arrows, Tab and history taint the line (unknown -> write_risky,
     h.gate.close();
   }
   const n3 = harness('linux', 'n3');
+  // Without a trusted echo, arrows still taint; the cursor model inserts at the cursor, so the
+  // line is 'rm -rf /ls' and keeps its stricter class.
   n3.gate.input('ls\x1b[D\x1b[Drm -rf /\r');
   const verdict = n3.controls.find((c) => c.type === 'verdict') as Extract<
     ControlMessage,
     { type: 'verdict' }
   >;
-  assertEquals([verdict.class, verdict.unknown], ['write_risky', true]);
+  assertEquals([verdict.line, verdict.class, verdict.unknown], ['rm -rf /ls', 'destructive', true]);
   n3.gate.close();
 });
 
@@ -296,4 +304,282 @@ Deno.test('gate: windows chained or path-qualified lines are never read or one-s
     assert(!h.device().includes('\r'), line);
     h.gate.close();
   }
+});
+
+function echoHarness(level: SupportLevel = 'n3') {
+  let time = 0, counter = 0;
+  const tasks = new Map<number, { at: number; fn: () => void }>();
+  const h = harness('routeros', level, {
+    now: () => time,
+    schedule: (fn, ms) => {
+      const id = ++counter;
+      tasks.set(id, { at: time + ms, fn });
+      return id;
+    },
+    cancel: (id) => {
+      tasks.delete(id);
+    },
+  });
+  const advance = (ms: number) => {
+    const end = time + ms;
+    while (true) {
+      const next = [...tasks.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > end) break;
+      time = next[1].at;
+      tasks.delete(next[0]);
+      next[1].fn();
+    }
+    time = end;
+  };
+  const prompt = '[mns-support@CCS.EXAMPLE] > ';
+  h.gate.observeOutput(prompt);
+  return {
+    ...h,
+    advance,
+    draw: (line: string, prefix = prompt) => h.gate.observeOutput('\r\x1b[2K' + prefix + line),
+  };
+}
+
+Deno.test('echo: RouterOS Tab completion runs the drawn read after settling', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/pp\t');
+  h.draw('/ppp/');
+  h.gate.input('act\t');
+  h.draw('/ppp/active/');
+  h.gate.input('pri\t');
+  h.draw('/ppp/active/print ');
+  h.gate.input('\r');
+  assert(!h.device().includes('\r'));
+  h.advance(149);
+  assertEquals(h.events.length, 0);
+  h.advance(1);
+  assertEquals(h.controls, []);
+  assertEquals(h.events.map((e) => [e.line, e.class, e.unknown, e.verdict]), [[
+    '/ppp/active/print',
+    'read',
+    false,
+    'allowed',
+  ]]);
+  assert(h.device().endsWith('\r'));
+  h.gate.close();
+});
+
+Deno.test('echo: tainted writes show echo and typed, queue survives settling and verdict', () => {
+  const h = echoHarness();
+  const typed = '/ip/addradd address=192.0.2.1/24 interface=ether1';
+  const echo = '/ip/address/add address=192.0.2.1/24 interface=ether1';
+  h.gate.input('/ip/addr\tadd address=192.0.2.1/24 interface=ether1');
+  h.draw(echo);
+  h.gate.input('\rnext');
+  h.advance(150);
+  const verdict = h.controls.find((c) => c.type === 'verdict');
+  assert(verdict?.type === 'verdict');
+  assertEquals([verdict.line, verdict.typed, verdict.unknown], [echo, typed, false]);
+  assert(!h.device().includes('\r'));
+  h.gate.decide({ type: 'confirm', id: verdict.id });
+  assert(h.device().endsWith('\rnext'));
+  h.gate.close();
+});
+
+Deno.test('echo: forged identity, faint suggestions, scroll markers, missing or empty prompt fail closed', () => {
+  for (
+    const [prefix, echo] of [
+      ['[forged@OTHER] > ', '/interface print'],
+      ['[mns-support@CCS.EXAMPLE] > ', '\x1b[2m/interface print'],
+      ['[mns-support@CCS.EXAMPLE] > ', '$/interface print'],
+      ['[mns-support@CCS.EXAMPLE] > ', '</interface print'],
+      ['no prompt ', '/interface print'],
+      ['[mns-support@CCS.EXAMPLE] > ', ''],
+    ]
+  ) {
+    const h = echoHarness('n1');
+    h.gate.input('/int\t');
+    h.draw(echo, prefix);
+    h.gate.input('\r');
+    h.advance(150);
+    assertEquals(h.events.map((e) => [e.line, e.class, e.rule]), [[
+      '/int',
+      'write_risky',
+      'tainted-input',
+    ]]);
+    assert(!h.device().includes('\r'));
+    h.gate.close();
+  }
+});
+
+Deno.test('echo: untainted mismatch is risky and keeps stricter classes', () => {
+  for (
+    const [echo, cls] of [['/interface print', 'write_risky'], [
+      '/system reset-configuration',
+      'destructive',
+    ], [
+      '/export show-sensitive',
+      'secret_read',
+    ], ['/system ssh 192.0.2.1', 'pivot']]
+  ) {
+    const h = echoHarness('n1');
+    h.gate.input('/system resource print');
+    h.draw(echo);
+    h.gate.input('\r');
+    h.advance(150);
+    assertEquals(h.events.map((e) => [e.line, e.class, e.unknown, e.rule]), [[
+      echo,
+      cls,
+      true,
+      'echo-mismatch',
+    ]]);
+    const blocked = h.controls.find((c) => c.type === 'blocked');
+    assert(blocked?.type === 'blocked');
+    assertEquals(blocked.typed, '/system resource print');
+    h.gate.close();
+  }
+});
+
+Deno.test('echo: tracked arrows edit at cursor without taint', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/interface prnt\x1b[D\x1b[Di');
+  h.draw('/interface print');
+  assertEquals([h.gate.line, h.gate.tainted], ['/interface print', false]);
+  h.gate.input('\r');
+  // Cursor-model edits wait for the device echo to confirm them.
+  assertEquals(h.events, []);
+  h.advance(150);
+  assertEquals([h.events[0].line, h.events[0].verdict], ['/interface print', 'allowed']);
+  h.gate.close();
+});
+
+Deno.test('echo: cursor-model edits without a trusted echo taint the line', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/interface prnt\x1b[D\x1b[Di');
+  h.draw('/interface prnti');
+  h.gate.input('\r');
+  h.advance(150);
+  assertEquals([h.events[0]?.rule, h.events[0]?.unknown], ['echo-mismatch', true]);
+  h.gate.close();
+});
+
+Deno.test('echo: Ctrl+C cancels held Enter and queued input', () => {
+  const h = echoHarness();
+  h.gate.input('/int\t\rdiscard');
+  h.gate.input('\x03fresh');
+  h.advance(2000);
+  assertEquals(h.controls, []);
+  assertEquals(h.events, []);
+  assertEquals(h.gate.line, 'fresh');
+  assert(h.device().endsWith('\x03fresh'));
+  assert(!h.device().includes('\r'));
+  h.gate.close();
+});
+
+Deno.test('echo: output resets quiet period but settling has a 1000 ms cap', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/int\t');
+  h.draw('/interface print');
+  h.gate.input('\r');
+  for (let i = 0; i < 9; i++) {
+    h.advance(100);
+    h.draw('/interface print');
+  }
+  assertEquals(h.events.length, 0);
+  h.advance(100);
+  assertEquals(h.events[0].verdict, 'allowed');
+  h.gate.close();
+});
+
+Deno.test('gate: cursor editing handles Home End Delete and control keys', () => {
+  const h = harness('linux', 'n1');
+  h.gate.input('abXY\x1b[1~\x1bOC\x1b[3~');
+  assertEquals(h.gate.line, 'aXY');
+  h.gate.input('\x1b[4~\x1bOD\x7f');
+  assertEquals(h.gate.line, 'aY');
+  h.gate.input('\x01z\x05 foo bar \x17');
+  assertEquals(h.gate.line, 'zaY foo ');
+  h.gate.input('\x1bOH\x1b[C\x0b');
+  assertEquals(h.gate.line, 'z');
+  h.gate.input('\x1bOF!\x1b[H\x1b[F');
+  assertEquals([h.gate.line, h.gate.tainted], ['z!', false]);
+  h.gate.close();
+});
+
+Deno.test('echo: prompt identities and RouterOS path are extracted without consuming commands', () => {
+  for (
+    const [dialect, prompt, id] of [
+      ['routeros', '[mns-support@CCS.EXAMPLE] /ppp<SAFE>> ', 'mns-support@CCS.EXAMPLE'],
+      ['vrp', '<switch> ', 'switch'],
+      ['linux', 'root@host:~# ', 'root@host'],
+      ['proxmox', '[root@host ~]# ', 'root@host'],
+      ['bsd', 'root@host:~ # ', 'root@host'],
+      ['ios', 'switch(config-if)# ', 'switch'],
+      ['junos', 'root@host> ', 'root@host'],
+      ['fortios', 'fortigate (root) # ', 'fortigate'],
+      ['dmos', 'switch(config)# ', 'switch'],
+      ['vsol', 'olt# ', 'olt'],
+    ] as const
+  ) {
+    const match = loadRules(dialect).echoPrompt?.exec(prompt + 'command');
+    assertEquals([match?.[0], match?.groups?.id], [prompt, id], dialect);
+    if (dialect === 'routeros') assertEquals(match?.groups?.path, '/ppp');
+  }
+  assertEquals(loadRules('windows').echoPrompt, undefined);
+  assertEquals(loadRules('other').echoPrompt, undefined);
+});
+
+Deno.test('echo: selected menu classification is committed and unknown echo remains unknown', () => {
+  const h = echoHarness('n1');
+  h.gate.input('/int\t');
+  h.draw('/interface');
+  h.gate.input('\r');
+  h.advance(150);
+  h.gate.observeOutput('\r\n[mns-support@CCS.EXAMPLE] /interface> ');
+  h.gate.input('pri\t');
+  h.draw('print', '[mns-support@CCS.EXAMPLE] /interface> ');
+  h.gate.input('\r');
+  h.advance(150);
+  assertEquals(h.events.map((e) => [e.class, e.verdict]), [['read', 'allowed'], [
+    'read',
+    'allowed',
+  ]]);
+  h.gate.input('foo\t');
+  h.draw('/unrecognized argument=value');
+  h.gate.input('\r');
+  h.advance(150);
+  assertEquals([h.events[2].class, h.events[2].unknown, h.events[2].rule], [
+    'write_risky',
+    true,
+    null,
+  ]);
+  h.gate.close();
+});
+
+Deno.test('echo: alternate screen and unlearned identity retain synchronous fallback', () => {
+  const h = echoHarness('n1');
+  h.gate.observeOutput('\x1b[?1049h');
+  h.gate.input('\r');
+  assertEquals(h.events, []);
+  h.gate.input('/int\t\r');
+  assertEquals(h.events[0].rule, 'tainted-input');
+  h.gate.observeOutput('\x1b[?1049l');
+  h.gate.close();
+  const bare = harness('routeros', 'n1');
+  bare.gate.input('/int\t\r');
+  assertEquals(bare.events[0].rule, 'tainted-input');
+  bare.gate.close();
+});
+
+Deno.test('echo: shown and typed secret values are redacted; close cancels settling', () => {
+  const h = echoHarness();
+  h.gate.input('/user se\t password=example-secret');
+  h.draw('/user set admin password=example-secret');
+  h.gate.input('\r');
+  h.advance(150);
+  const verdict = h.controls.find((c) => c.type === 'verdict');
+  assert(verdict?.type === 'verdict');
+  assert(!verdict.line.includes('example-secret'));
+  assert(!verdict.typed?.includes('example-secret'));
+  h.gate.close();
+  const waiting = echoHarness();
+  waiting.gate.input('/int\t\r');
+  waiting.gate.close();
+  waiting.advance(2000);
+  assertEquals(waiting.events, []);
 });

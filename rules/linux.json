@@ -1,5 +1,6 @@
 {
   "dialect": "linux",
+  "echoPrompt": "^(?:\\[)?(?<id>[A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?:(?::| )[^\\r\\n#$>\\]]*)?\\]?[#$>] ?",
   "description": "POSIX shells (bash, sh, zsh) on Linux. Each segment of a pipeline or command list is classified; the strictest class wins. Command substitution, continuation lines and unbalanced quotes are at least write_risky.",
   "syntax": "posix",
   "clearKeys": [

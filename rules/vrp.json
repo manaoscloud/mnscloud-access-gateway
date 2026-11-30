@@ -1,5 +1,6 @@
 {
   "dialect": "vrp",
+  "echoPrompt": "^[<\\[](?<id>[^\\s<>\\[\\]]{1,64})[>\\]] ?",
   "description": "Huawei VRP 5/8 CLI (user view and system view). Anything that is not a display/diagnostic command needs confirmation; unknown commands are write_risky.",
   "syntax": "plain",
   "flags": "i",
