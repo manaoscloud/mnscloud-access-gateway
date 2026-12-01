@@ -987,6 +987,9 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
   /** Runs the verify commands in a second connection; true when they all pass. */
   const verifyNewSession = async (signal?: AbortSignal): Promise<boolean> => {
     if (signal?.aborted) return false;
+    const verifyCommands = exec.provision
+      ? [dialect === 'vrp' ? 'display version' : '/system identity print']
+      : exec.verify;
     let ok = false;
     const before = clients.length;
     let connection: { end(): void; destroy(): void } | null = null;
@@ -1006,16 +1009,18 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         const shell = await openShell(client, (view) => VRP_PROMPT.test('\n' + lastLineOf(view)));
         if (!(await shell.waitPrompt(PROMPT_TIMEOUT_MS))) return false;
         await runInShell(shell, 'screen-length 0 temporary', COMMAND_TIMEOUT_MS, null);
-        for (const command of exec.verify) {
+        for (const command of verifyCommands) {
           const { run, output } = await runShell(shell, 'verify', command, COMMAND_TIMEOUT_MS, 'N');
-          if (run.timedOut || run.unexpectedConfirm || VRP_ERROR.test(output)) return false;
+          if (run.timedOut || run.unexpectedConfirm || VRP_ERROR.test(output)) {
+            return false;
+          }
         }
         return true;
       }
       const profile = CLI[dialect];
       if (profile) {
         const shell = await openCli(client, profile);
-        for (const command of exec.verify) {
+        for (const command of verifyCommands) {
           const { run, output } = await runShell(
             shell,
             'verify',
@@ -1025,11 +1030,13 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
             command,
             profile,
           );
-          if (run.timedOut || run.unexpectedConfirm || profile.error.test(output)) return false;
+          if (run.timedOut || run.unexpectedConfirm || profile.error.test(output)) {
+            return false;
+          }
         }
         return true;
       }
-      for (const command of exec.verify) {
+      for (const command of verifyCommands) {
         const r = await runChannel(client, 'verify', command, verifyWire(command));
         // RouterOS gives no exit status over exec; Linux must exit 0.
         if (dialect === 'routeros' ? r.exitCode !== null && r.exitCode !== 0 : r.exitCode !== 0) {
@@ -1097,8 +1104,8 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
       throw new ExecFail('CREDENTIAL_UNAVAILABLE', 'failed', 'credential_unavailable');
     }
     secrets.next = received;
-    const user = current.username || init.username;
-    if ((received.username || init.username) !== user) {
+    const user = exec.provision?.username ?? (current.username || init.username);
+    if ((received.username || (exec.provision ? user : init.username)) !== user) {
       return refuse(
         'blocked',
         'CREDENTIAL_MISMATCH',
@@ -1116,6 +1123,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         'The new credential is not acceptable; nothing was changed.',
       );
     }
+    if (exec.provision) secrets.next = { ...received, username: user };
     return { user, password: received.password };
   };
 
@@ -1162,6 +1170,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
     if (!secrets.next || !secrets.credential) return 'unknown';
     const withNew = await tryLogin(secrets.next);
     const withCurrent = await tryLogin(secrets.credential);
+    if (exec.provision && withNew === 'ok' && withCurrent === 'ok') return 'new';
     if (withNew === 'ok' && withCurrent === 'refused') return 'new';
     if (withCurrent === 'ok' && withNew === 'refused') return 'current';
     return 'unknown';
@@ -1271,6 +1280,43 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         4096,
       );
       if (!(await guard(shell.waitPrompt(PROMPT_TIMEOUT_MS)))) throw new ExecFail('PROMPT_TIMEOUT');
+      if (exec.provision) {
+        const login = secrets.credential!.username || init.username;
+        if (!DEVICE_USER.test(login)) throw new ExecFail('CREDENTIAL_UNSAFE');
+        const address = await runShell(
+          shell,
+          'system',
+          `:put [/user get [find name="${login}"] address]`,
+          COMMAND_TIMEOUT_MS,
+          null,
+        );
+        const lines = address.output.split(/\r?\n/).map((v) => v.trim())
+          .filter((v) => v && !v.startsWith(':put ') && !ROS_PROMPT.test(v));
+        const value = lines.join('');
+        if (
+          address.run.timedOut || ROS_ERROR.test(address.output) ||
+          (value && !/^[0-9a-fA-F:.,/]+$/.test(value))
+        ) throw new ExecFail('ADDRESS_UNAVAILABLE');
+        const { username: user, level } = exec.provision;
+        const group = level === 'n1' ? 'read' : 'mns-support-n2';
+        const fields =
+          `group=${group} password="${
+            secrets.next!.password
+          }" comment="MNSCloud: suporte nivel ${level.toUpperCase()}"` +
+          (value ? ` address="${value}"` : '');
+        const command =
+          `:if ([:len [/user find name="${user}"]] = 0) do={/user add name=${user} ${fields}} else={/user set [find name="${user}"] ${fields}}`;
+        steps = [{
+          command,
+          display: command.replaceAll(secrets.next!.password!, REDACTED_MARK),
+        }];
+        if (level === 'n2') {
+          steps.unshift({
+            command:
+              ':if ([:len [/user group find name="mns-support-n2"]] = 0) do={/user group add name=mns-support-n2 policy=read,write,test,ssh,winbox,api,!local,!telnet,!ftp,!reboot,!policy,!password,!web,!sniff,!sensitive,!romon,!rest-api comment="MNSCloud: suporte nivel N2"}',
+          });
+        }
+      }
       // 1. backup before the change (outside safe mode)
       const backupCommand = `/export file=${backup}`;
       const backupRun = await runShell(shell, 'system', backupCommand, EXPORT_TIMEOUT_MS, null);
@@ -1429,6 +1475,109 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
       }
       conn.destroy();
       throw error;
+    }
+  };
+
+  const vrpProvision = async () => {
+    const conn = await connectFirst('');
+    let mutated = false;
+    let saveUncertain = false;
+    let undo: (() => Promise<boolean>) | undefined;
+    try {
+      const rot = await prepareRotation();
+      if (!rot) {
+        conn.end();
+        return;
+      }
+      const shell = await openShell(raw(conn), (view) => VRP_PROMPT.test('\n' + lastLineOf(view)));
+      if (!(await guard(shell.waitPrompt(PROMPT_TIMEOUT_MS)))) throw new ExecFail('PROMPT_TIMEOUT');
+      const command = async (
+        line: string,
+        phase: 'system' | 'step' | 'rollback' = 'system',
+        display = line,
+      ) => {
+        const r = await runShell(shell, phase, line, STEP_TIMEOUT_MS, 'Y', display);
+        if (r.run.timedOut || r.run.unexpectedConfirm || VRP_ERROR.test(r.output)) {
+          throw new ExecFail('STEP_FAILED');
+        }
+      };
+      await command('screen-length 0 temporary');
+      await command(`save ${exec.backupName}.cfg`);
+      undo = async () => {
+        let ok = true;
+        for (
+          const line of [
+            'return',
+            'system-view',
+            'aaa',
+            `undo local-user ${rot.user}`,
+            'quit',
+            `undo ssh user ${rot.user}`,
+            'return',
+          ]
+        ) {
+          try {
+            await command(line, 'rollback');
+          } catch {
+            ok = false;
+          }
+        }
+        return ok;
+      };
+      await command('system-view');
+      mutated = true;
+      rstate.changeMayHaveRun = true;
+      rstate.hint = { kind: 'vrp', saved: null };
+      const steps = [
+        ...rotationSteps(rot).slice(0, 2),
+        {
+          command: `local-user ${rot.user} privilege level ${
+            exec.provision!.level === 'n1' ? 1 : 2
+          }`,
+        },
+        { command: `local-user ${rot.user} service-type ssh` },
+        { command: 'quit' },
+        { command: `ssh user ${rot.user} authentication-type password` },
+        { command: `ssh user ${rot.user} service-type stelnet` },
+      ];
+      const started = Date.now();
+      for (const step of steps) {
+        if (deadlineExceeded(started, Date.now(), exec.rollbackSeconds)) {
+          throw new ExecFail('DEADLINE');
+        }
+        await command(step.command, 'step', step.display);
+      }
+      await command('return');
+      if (!(await verifyNewSession())) throw new ExecFail('VERIFY_FAILED');
+      if (deadlineExceeded(started, Date.now(), exec.rollbackSeconds)) {
+        throw new ExecFail('DEADLINE');
+      }
+      saveUncertain = true;
+      const saved = await runShell(shell, 'system', 'save', STEP_TIMEOUT_MS, 'Y');
+      if (!saved.run.timedOut && !saved.run.closed) saveUncertain = false;
+      if (
+        saved.run.timedOut || saved.run.closed || saved.run.unexpectedConfirm ||
+        VRP_ERROR.test(saved.output)
+      ) {
+        throw new ExecFail('SAVE_FAILED');
+      }
+      rstate.hint = { kind: 'vrp', saved: true };
+      emit('applied');
+    } catch (error) {
+      const restored = mutated && await undo?.();
+      if (restored && !saveUncertain) {
+        rstate.hint = { kind: 'vrp', saved: false };
+        result.rollback = { method: 'none', armed: false, fired: true, pendingReboot: false };
+      }
+      emit(restored && !saveUncertain ? 'rolled_back' : 'failed', {
+        code: error instanceof ExecFail ? error.code : 'CONNECTION_LOST',
+        message: restored && !saveUncertain
+          ? 'Provisioning failed; the level user was removed.'
+          : 'Provisioning could not be confirmed.',
+      });
+      if (error instanceof ExecAbort) throw error;
+    } finally {
+      conn.destroy();
     }
   };
 
@@ -2361,7 +2510,12 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
 
   let finish: Exit | null = null;
   try {
-    if (rotation && !['routeros', 'vrp', 'linux', 'proxmox'].includes(dialect)) {
+    if (
+      rotation &&
+      !(exec.provision ? ['routeros', 'vrp'] : ['routeros', 'vrp', 'linux', 'proxmox']).includes(
+        dialect,
+      )
+    ) {
       // No rotation template exists for the other dialects: refuse, never approximate.
       throw new ExecFail('ROTATION_UNSUPPORTED');
     }
@@ -2374,8 +2528,9 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
       } else throw new ExecFail('DIALECT_UNSUPPORTED');
     } else if (exec.safeChange === 'routeros_safe_mode' && dialect === 'routeros') {
       await routerosChange();
-    } else if (exec.safeChange === 'vrp5_schedule_reboot' && dialect === 'vrp') await vrpChange();
-    else if (
+    } else if (exec.safeChange === 'vrp5_schedule_reboot' && dialect === 'vrp') {
+      await (exec.provision ? vrpProvision() : vrpChange());
+    } else if (
       exec.safeChange === 'systemd_deadman' && (dialect === 'linux' || dialect === 'proxmox')
     ) await linuxChange();
     else if (exec.safeChange === 'reload_in' && dialect === 'ios') await iosChange();

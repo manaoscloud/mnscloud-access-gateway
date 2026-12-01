@@ -152,6 +152,9 @@ export interface ExecDeviceOptions {
   kind: 'linux' | 'routeros' | 'vrp';
   /** `id -u` answer of a linux device. */
   uid?: number;
+  loginAddress?: string;
+  levelUsers?: [string, string][];
+  failProvisionUndo?: boolean;
   /** Overrides the answer to an exec command (undefined: the default one). */
   respond?: (command: string) => ExecReply | undefined;
   host?: string;
@@ -201,6 +204,7 @@ export interface ExecDevice {
   saved: boolean;
   /** Current login password of `support`; every authentication reads it (mutable on purpose). */
   password: string;
+  levelUsers: Map<string, string>;
   /** VRP: the password in the saved configuration (what a reboot restores). */
   savedPassword: string;
   /** Linux: armed dead-man timers (unit -> script path). */
@@ -236,6 +240,7 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
     scheduledReboot: false,
     saved: false,
     password: options.password ?? PASSWORD,
+    levelUsers: new Map(options.levelUsers),
     savedPassword: options.password ?? PASSWORD,
     timers: new Map(),
     scripts: new Map(),
@@ -333,6 +338,7 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
     return { stdout: 'ok\n', code: options.kind === 'routeros' ? null : 0 };
   };
 
+  let preSafeUsers = new Map<string, string>();
   // --- RouterOS-like shell ---
   // deno-lint-ignore no-explicit-any
   const rosShell = (stream: any, client: any) => {
@@ -342,6 +348,7 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
     stream.write(`MikroTik\r\n${prompt()}`);
     client.on('close', () => {
       if (device.safe && safeOwner === client) {
+        device.levelUsers = new Map(preSafeUsers);
         device.safe = false;
         device.pending = [];
         safeOwner = null;
@@ -364,6 +371,7 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
         }
         if (ch === '\x18') {
           if (!device.safe) {
+            preSafeUsers = new Map(device.levelUsers);
             device.safe = true;
             safeOwner = client;
             device.events.push('safe-taken');
@@ -391,6 +399,12 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
           if (command.startsWith('/export')) {
             device.files.push(command.replace(/^.*file=/, ''));
             stream.write('Configuration exported\r\n');
+          } else if (command.startsWith(':put [/user get')) {
+            stream.write((options.loginAddress ?? '') + '\r\n');
+          } else if (command.includes('/user add name=mns-support-')) {
+            const user = /\/user add name=(mns-support-n[12])/.exec(command)![1];
+            device.levelUsers.set(user, /password="([^"]+)"/.exec(command)![1]);
+            device.pending.push(command);
           } else if (command.includes(ROS_ERROR_WORD)) {
             stream.write('failure: bad thing happened\r\n');
           } else if (/^\/user set \[find name="support"\] password="[^"]*"$/.test(command)) {
@@ -473,6 +487,14 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
         } else if (command === 'return') {
           view = false;
           stream.write(prompt());
+        } else if (/^local-user mns-support-n[12] password /.test(command)) {
+          device.levelUsers.set(command.split(' ')[1], command.split(' ').at(-1)!);
+          stream.write(prompt());
+        } else if (command.startsWith('undo local-user ') && options.failProvisionUndo) {
+          stream.write(`Error: Cannot remove user.\r\n${prompt()}`);
+        } else if (command.startsWith('undo local-user ')) {
+          device.levelUsers.delete(command.split(' ').at(-1)!);
+          stream.write(prompt());
         } else if (/^local-user support password irreversible-cipher \S+$/.test(command)) {
           device.password = command.split(' ').at(-1)!;
           device.pending.push(command);
@@ -524,8 +546,8 @@ export function startExecDevice(hostKey: string, options: ExecDeviceOptions): Pr
     // deno-lint-ignore no-explicit-any
     client.on('authentication', (ctx: any) => {
       const base = ctx.username.replace(/\+ct(?:\d+w)?$/, '');
-      const ok = ctx.method === 'password' && base === 'support' &&
-        ctx.password === device.password &&
+      const ok = ctx.method === 'password' &&
+        ctx.password === (base === 'support' ? device.password : device.levelUsers.get(base)) &&
         !(options.rejectNewPassword && ctx.password !== (options.password ?? PASSWORD));
       if (ctx.method === 'password') device.logins.push({ username: ctx.username, ok });
       if (ok) {

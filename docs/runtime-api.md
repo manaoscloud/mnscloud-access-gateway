@@ -467,6 +467,38 @@ below it the request is `blocked` (`EXEC_BLOCKED`, a `system` step `credential r
 `rotate_level`) before anything connects. Only `verify` is classified (read, known, exec-read
 policy); the templates are fixed gateway commands and are not classified.
 
+Optional `provision: { "username": "mns-support-n1", "level": "n1" }` changes this into
+level-user provisioning (rotate only). The username must match `^mns-support-n[12]$` and agree
+with `level: "n1" | "n2"`; unknown fields are refused. The canonical JSON appends `provision`
+after `autonomous` when present, with keys `username`, then `level`; absent payloads keep their
+existing hash. Only RouterOS and VRP support provisioning; other rotation dialects return
+`ROTATION_UNSUPPORTED`.
+
+The initial connection still uses the assignment's full support credential. The `role=new`
+credential contains the new user's password; its username, when supplied, must match
+`provision.username`. Provisioning keeps the password validation and redaction below.
+
+- RouterOS: export, take safe mode, ensure the N2 group exists with policies
+  `read,write,test,ssh,winbox,api,!local,!telnet,!ftp,!reboot,!policy,!password,!web,!sniff,!sensitive,!romon,!rest-api`,
+  then add or update the level user (N1 group `read`, N2 group `mns-support-n2`).
+  Group/user comments are `MNSCloud: suporte nivel N1|N2`. Read the login user's `address`
+  before modifying and copy it when set. A failed verification drops safe mode.
+- VRP: back up, enter `system-view` / `aaa`, set the new user's password with
+  `irreversible-cipher`, privilege level 1 or 2 and service-type ssh; leave AAA and set
+  `ssh user <user> authentication-type password` and `service-type stelnet`.
+  No reboot is scheduled. Rollback removes the user with `aaa` / `undo local-user <user>` /
+  `quit` and `undo ssh user <user>`; its result uses rollback method `none`, fired true
+  after confirmed removal, pendingReboot false.
+- Verification opens a NEW SSH connection with the new username/password using the same target,
+  host-key pin and session sandbox, and runs `/system identity print` or `display version`.
+  Only successful verification permits safe-mode commit or VRP `save` (confirmation answered).
+- A clean success is `applied` / `credentialActive: new`; a confirmed rollback is
+  `rolled_back` / `current`. The original full account remains valid on success too.
+  RouterOS settlement therefore accepts both accounts working as `new`; only the original
+  working and the new login refused means `current`. Uncertain state is `unknown`.
+  VRP reports `current` only after confirmed undo, `new` after confirmed save, otherwise
+  `unknown` once modification may have begun.
+
 Credentials: the first login uses the `current` credential (`role` absent); before anything is
 changed the gateway asks for the `new` one (`need_credential` with `role: "new"` over IPC, API call
 `POST /connections/:uuid/credential?role=new`). Both secrets are registered for redaction.
