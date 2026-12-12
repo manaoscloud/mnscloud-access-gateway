@@ -214,6 +214,41 @@ async function runHub(
   return { reports, logs };
 }
 
+Deno.test('mgmt reconcile takes the login from the wrap when the secret holds only the password', async () => {
+  const chr = new FakeChr();
+  const reports: Record<string, unknown>[] = [];
+  let login = '';
+  const hub = {
+    uuid: '5d1c1c1e-2b1e-4a53-8f3a-6a4f9c0a1b22',
+    mode: 'report',
+    apiAddress: '10.98.0.1',
+    apiTlsSha256: 'a'.repeat(64),
+    excludedNets: ['10.98.1.0/24'],
+    desired,
+    desiredDigest: await digest(desired),
+  };
+  await new MgmtVpnReconciler({
+    api: {
+      mgmtVpnReconcile: () => Promise.resolve({ hub }),
+      mgmtVpnReconcileCredential: () =>
+        Promise.resolve({ wrapToken: 'wrap', username: 'mns-platform' }),
+      mgmtVpnReconcileReport: (body) => {
+        reports.push(body);
+        return Promise.resolve();
+      },
+    },
+    unwrap: () => Promise.resolve({ password: MEMORY_SECRET }),
+    rest: (_hub, credential) => {
+      login = String(credential.username);
+      return Promise.resolve(chr.client());
+    },
+    log: () => {},
+    now: () => new Date('2026-12-12T10:00:00Z'),
+  }).sync(true);
+  assertEquals(login, 'mns-platform');
+  assert(reports[0].result !== 'unreachable', JSON.stringify(reports[0]));
+});
+
 Deno.test('mgmt reconcile reports blocked when the credential is not configured (409)', async () => {
   const chr = new FakeChr();
   const rejected = (status: number) => () =>
