@@ -10,6 +10,7 @@ import { buildDenylist } from './denylist.ts';
 import { readEnvFile, requireBinding } from './env.ts';
 import { Gateway } from './gateway.ts';
 import { denoCapture, FileKeyStore, MgmtVpn } from './mgmt_vpn.ts';
+import { MgmtVpnReconciler, pinnedRouterOsRest } from './mgmt_vpn_reconcile.ts';
 import { denoRunner, NETNS_PREFIX, renderHostNft, SessionNetworks } from './netns.ts';
 import { openVaultUnwrapper } from './openvault.ts';
 import { RuntimeApi } from './runtime_api.ts';
@@ -67,12 +68,19 @@ async function main() {
     throw new Error('Configuration belongs to another gateway');
   }
   await cleanupLeftovers();
+  const reconciler = new MgmtVpnReconciler({
+    api,
+    unwrap: openVaultUnwrapper(config.openvault.address, config.openvault.caCertificatePem),
+    rest: pinnedRouterOsRest,
+    log,
+  });
   const mgmtVpn = new MgmtVpn({
     api,
     run: denoRunner,
     capture: denoCapture,
     keys: new FileKeyStore(),
     log,
+    reconcile: reconciler,
   });
   await applyHostFirewall(config);
   const networks = new SessionNetworks(

@@ -126,6 +126,12 @@ logged or sent); only the public key is reported to the API.
 - The worker is unchanged: it still gets a single `IP:port` permission.
 - Needs `wireguard-tools` (installed by the install and update scripts).
 
+The controller also reconciles the optional RouterOS 7 hub through `/rest` every ten minutes (and
+when the desired digest changes). `report` plans drift without changing the hub; `apply` takes a
+daily backup and changes only MNSCloud-tagged tenant objects and registered WireGuard peers. The
+RouterOS certificate is pinned by SHA-256 before REST, and the platform credential is an OpenVault
+single-use wrap held only in memory. See `docs/runtime-api.md` section 11.
+
 ## Update and rollback
 
 MNSCloud delivery (maintainers and AI agents) is the Agent rollout:
