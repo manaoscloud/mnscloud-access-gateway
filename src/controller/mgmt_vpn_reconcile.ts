@@ -52,7 +52,7 @@ export interface ReconcileHub {
 }
 export interface ReconcileApi {
   mgmtVpnReconcile(): Promise<unknown>;
-  mgmtVpnReconcileCredential(): Promise<{ wrapToken: string }>;
+  mgmtVpnReconcileCredential(): Promise<{ wrapToken: string; username?: string | null }>;
   mgmtVpnReconcileReport(body: Record<string, unknown>): Promise<void>;
 }
 export interface ReconcileCredential {
@@ -661,7 +661,7 @@ export class MgmtVpnReconciler {
     let rest: RestClient;
     const snapshot: Record<string, Array<Record<string, unknown>>> = {};
     let unregistered: unknown[] = [];
-    let issued: { wrapToken: string };
+    let issued: { wrapToken: string; username?: string | null };
     try {
       issued = await this.options.api.mgmtVpnReconcileCredential();
     } catch (e) {
@@ -676,7 +676,12 @@ export class MgmtVpnReconciler {
       return;
     }
     try {
-      const credential = await this.options.unwrap(issued.wrapToken);
+      const unwrapped = await this.options.unwrap(issued.wrapToken);
+      // The vault keeps the password; the login comes with the wrap (credential username).
+      const credential = {
+        ...unwrapped,
+        username: unwrapped.username || issued.username || undefined,
+      };
       if (!credential.username || !credential.password) {
         throw new Error('Reconcile credential has no username/password');
       }
