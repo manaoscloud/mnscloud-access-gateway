@@ -1,5 +1,6 @@
 // RouterOS 7 REST reconciliation for the management-VPN hub. Only MNSCloud-tagged objects are
 // writable. TLS is pinned on the socket before the first HTTP byte is written.
+import http from 'node:http';
 import tls from 'node:tls';
 import { cidrContains, cidrOffset, formatAddress, parseAddress, parseCidr } from '../shared/ip.ts';
 
@@ -21,6 +22,7 @@ export interface ReconcileOperation {
   action: 'add' | 'set' | 'remove' | 'move';
   id?: string;
   fields?: Record<string, unknown>;
+  placeBefore?: string;
 }
 export interface ReconcilePeer {
   address: string;
@@ -79,6 +81,7 @@ const same = (a: unknown, b: unknown, key: string) =>
   ['allowed-address', 'dst-port', 'to-addresses'].includes(key)
     ? csv(a) === csv(b)
     : String(a ?? '') === String(b ?? '');
+const isTrue = (v: unknown) => String(v) === 'true';
 const idOf = (row: Record<string, unknown>) => String(row['.id'] ?? row.id ?? '');
 function basePorts(snapshot: Record<string, Array<Record<string, unknown>>>): string[] {
   const row = (snapshot['/ip/firewall/filter'] ?? []).find((x) => x.comment === BASE_TCP_RULE);
@@ -273,14 +276,83 @@ function unregisteredPeers(
   const keys = new Set((desired.peers ?? []).map((p) => p.publicKey).filter(Boolean));
   return (snapshot['/interface/wireguard/peers'] ?? []).filter((row) =>
     row.interface === 'wg-mgmt' &&
-    (row.disabled === true ||
+    (isTrue(row.disabled) ||
       (!String(row.comment ?? '').startsWith(PEER) && !keys.has(String(row['public-key'] ?? ''))))
   ).map((row) => ({
     id: idOf(row),
     publicKey: String(row['public-key'] ?? ''),
     comment: String(row.comment ?? ''),
-    disabled: row.disabled === true,
+    disabled: isTrue(row.disabled),
   }));
+}
+
+const isTenantRow = (r: Record<string, unknown>) => String(r.comment ?? '').startsWith(TENANT);
+function firstForeignNat(snapshot: Record<string, Array<Record<string, unknown>>>) {
+  return (snapshot['/ip/firewall/nat'] ?? []).find((r) => !isTrue(r.dynamic) && !isTenantRow(r));
+}
+function filterAnchor(snapshot: Record<string, Array<Record<string, unknown>>>, chain: unknown) {
+  const comment = chain === 'input' ? INPUT_ANCHOR : BASE_TCP_RULE;
+  const row = (snapshot['/ip/firewall/filter'] ?? []).find((r) => r.comment === comment);
+  return row ? idOf(row) : undefined;
+}
+function addAnchor(
+  item: { path: string; fields: Record<string, unknown> },
+  snapshot: Record<string, Array<Record<string, unknown>>>,
+): string | undefined {
+  if (item.path === '/ip/firewall/filter') return filterAnchor(snapshot, item.fields.chain);
+  if (item.path === '/ip/firewall/nat') {
+    const row = firstForeignNat(snapshot);
+    return row ? idOf(row) : undefined;
+  }
+}
+/** Moves of existing tenant rows so that they keep the desired order before their anchor. */
+export function planMoves(
+  wanted: Array<{ path: string; fields: Record<string, unknown> }>,
+  snapshot: Record<string, Array<Record<string, unknown>>>,
+): ReconcileOperation[] {
+  const ops: ReconcileOperation[] = [];
+  const groups: Array<{ path: string; chain?: string; anchor?: string }> = [
+    { path: '/ip/firewall/filter', chain: 'forward', anchor: filterAnchor(snapshot, 'forward') },
+    { path: '/ip/firewall/filter', chain: 'input', anchor: filterAnchor(snapshot, 'input') },
+    {
+      path: '/ip/firewall/nat',
+      anchor: (() => {
+        const row = firstForeignNat(snapshot);
+        return row ? idOf(row) : undefined;
+      })(),
+    },
+  ];
+  for (const group of groups) {
+    const sim = (snapshot[group.path] ?? []).map(idOf);
+    const ids = wanted.filter((x) =>
+      x.path === group.path && (group.chain === undefined || x.fields.chain === group.chain)
+    ).map((i) => (snapshot[group.path] ?? []).find((r) => identity(i, r))).filter(Boolean)
+      .map((r) => idOf(r!));
+    for (let i = ids.length - 1; i >= 0; i--) {
+      const next = i + 1 < ids.length ? ids[i + 1] : group.anchor;
+      if (!next) continue;
+      const from = sim.indexOf(ids[i]);
+      const to = sim.indexOf(next);
+      if (from > to && to >= 0) {
+        ops.push({ path: group.path, action: 'move', id: ids[i], fields: { destination: next } });
+        sim.splice(from, 1);
+        sim.splice(to, 0, ids[i]);
+      }
+    }
+  }
+  return ops;
+}
+/** Values that cannot be derived are never planned as a rule without them. */
+export function reconcileBlocker(
+  d: ReconcileDesired,
+  snapshot: Record<string, Array<Record<string, unknown>>>,
+): string | null {
+  if (!(snapshot['/ip/firewall/filter'] ?? []).some((r) => r.comment === BASE_TCP_RULE)) {
+    return 'base hub rules missing (support tcp rule not found)';
+  }
+  if (!natAddress(snapshot)) return 'mgmt-support address list missing; NAT address unknown';
+  if ((d.deviceTcpPorts ?? basePorts(snapshot)).length === 0) return 'device tcp ports unknown';
+  return null;
 }
 
 export function planReconcile(
@@ -295,11 +367,18 @@ export function planReconcile(
   );
   for (const item of wanted) {
     const rows = item.path === '/interface/wireguard/peers'
-      ? peers.filter((r) => r.disabled !== true)
+      ? peers.filter((r) => !isTrue(r.disabled))
       : (snapshot[item.path] ?? []);
     const found = rows.find((r) => identity(item, r));
-    if (!found) operations.push({ path: item.path, action: 'add', fields: item.fields });
-    else {
+    if (!found) {
+      const placeBefore = addAnchor(item, snapshot);
+      operations.push({
+        path: item.path,
+        action: 'add',
+        fields: item.fields,
+        ...(placeBefore ? { placeBefore } : {}),
+      });
+    } else {
       const fields = { ...item.fields };
       if (item.path === '/interface/wireguard/peers') {
         const preserved = String(found['allowed-address'] ?? '').split(',').filter((raw) => {
@@ -333,43 +412,25 @@ export function planReconcile(
       if (!comment.startsWith(TENANT) && !comment.startsWith(PEER)) continue;
       const wantedRow = wanted.some((item) => item.path === path && identity(item, row));
       if (
-        !wantedRow && row.disabled !== true &&
+        !wantedRow && !isTrue(row.disabled) &&
         !(path === '/interface/wireguard/peers' && (d.peers ?? []).length === 0)
       ) operations.push({ path, action: 'remove', id: idOf(row) });
     }
   }
-  for (const path of ['/ip/firewall/filter', '/ip/firewall/nat']) {
-    const rows = snapshot[path] ?? [];
-    const groups = path === '/ip/firewall/filter'
-      ? [['forward', rows.find((r) => r.comment === BASE_TCP_RULE)?.['.id']], [
-        'input',
-        rows.find((r) => r.comment === INPUT_ANCHOR)?.['.id'],
-      ]]
-      : [['nat', rows[0]?.['.id']]];
-    for (const [chain, anchor] of groups) {
-      const items = wanted.filter((x) =>
-        x.path === path && (path !== '/ip/firewall/filter' || x.fields.chain === chain)
-      );
-      const ids = items.map((i) => idOf(rows.find((r) => identity(i, r)) ?? {})).filter(Boolean);
-      for (let i = 0; i < ids.length; i++) {
-        const current = rows.findIndex((r) => idOf(r) === ids[i]);
-        const next = ids[i + 1] ?? anchor;
-        const destination = next ? rows.findIndex((r) => idOf(r) === String(next)) : -1;
-        if (current >= 0 && destination >= 0 && current > destination) {
-          operations.push({
-            path,
-            action: 'move',
-            id: ids[i],
-            fields: { destination: String(next) },
-          });
-        }
-      }
-    }
-  }
+  operations.push(...planMoves(wanted, snapshot));
   return operations;
 }
 
 class RestNetworkError extends Error {}
+class RestBlockedError extends Error {}
+function errorDetail(text: string): string {
+  try {
+    const v = JSON.parse(text) as Record<string, unknown>;
+    return String(v.detail ?? v.message ?? '').slice(0, 200);
+  } catch {
+    return '';
+  }
+}
 function requestOnPinnedSocket(
   host: string,
   auth: string,
@@ -388,70 +449,88 @@ function requestOnPinnedSocket(
       minVersion: 'TLSv1.2',
     });
     let settled = false;
-    const fail = (e: Error) => {
+    let req: http.ClientRequest | undefined;
+    const finish = (run: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      run();
       socket.destroy();
-      reject(e);
+      req?.destroy();
     };
+    const fail = (e: Error) => finish(() => reject(e));
     const timer = setTimeout(
       () => fail(new RestNetworkError('RouterOS REST request timed out')),
       15000,
     );
-    socket.once('error', (e) => fail(new RestNetworkError(e.message)));
+    socket.on('error', (e) => fail(new RestNetworkError(e.message)));
     socket.once('secureConnect', () => {
       const actual = String(socket.getPeerCertificate()?.fingerprint256 ?? '').replaceAll(':', '')
         .toLowerCase();
       if (actual !== pin.toLowerCase()) return fail(new Error('tls pin mismatch'));
-      const payload = body === undefined ? '' : JSON.stringify(body);
-      const headers = [
-        `${method} /rest${path} HTTP/1.1`,
-        `Host: ${url.hostname}`,
-        `Authorization: Basic ${auth}`,
-        'Accept: application/json',
-        ...(body === undefined
-          ? []
-          : ['Content-Type: application/json', `Content-Length: ${Buffer.byteLength(payload)}`]),
-        'Connection: close',
-        '',
-        payload,
-      ];
-      socket.write(headers.join('\r\n'));
-    });
-    let data = '';
-    socket.on('data', (chunk) => {
-      data += new TextDecoder().decode(chunk);
-      const split = data.indexOf('\r\n\r\n');
-      if (split < 0) return;
-      const head = data.slice(0, split);
-      const status = Number(/^HTTP\/\d\.\d (\d+)/.exec(head)?.[1] ?? 0);
-      const text = data.slice(split + 4);
-      if (!status) return;
-      if (status >= 300) return fail(new Error(`RouterOS REST HTTP ${status}`));
-      if (
-        head.toLowerCase().includes('transfer-encoding: chunked') && !text.endsWith('\r\n0\r\n\r\n')
-      ) return;
-      clearTimeout(timer);
-      settled = true;
-      socket.destroy();
-      if (status === 204 || !text.trim()) return resolve(null);
+      const payload = body === undefined ? undefined : JSON.stringify(body);
       try {
-        resolve(JSON.parse(text.replace(/\r\n0\r\n\r\n$/, '')));
-      } catch {
-        fail(new RestNetworkError('Invalid RouterOS REST response'));
+        req = http.request({
+          agent: Object.assign(new http.Agent({ keepAlive: false }), {
+            createConnection: () => socket,
+          }),
+          method,
+          path: `/rest${path}`,
+          headers: {
+            Host: url.host,
+            Authorization: `Basic ${auth}`,
+            Accept: 'application/json',
+            Connection: 'close',
+            ...(payload === undefined ? {} : {
+              'Content-Type': 'application/json',
+              'Content-Length': String(Buffer.byteLength(payload)),
+            }),
+          },
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c: Buffer) => chunks.push(Buffer.from(c)));
+          res.on('error', (e) => fail(new RestNetworkError(e.message)));
+          res.on('end', () => {
+            const status = res.statusCode ?? 0;
+            const text = Buffer.concat(chunks).toString('utf8');
+            if (status === 401 || status === 403) {
+              return fail(new RestBlockedError('credential refused'));
+            }
+            if (status < 200 || status >= 300) {
+              const detail = errorDetail(text);
+              return fail(new Error(`RouterOS REST HTTP ${status}${detail ? `: ${detail}` : ''}`));
+            }
+            if (status === 204 || !text.trim()) return finish(() => resolve(null));
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              return fail(new RestNetworkError('Invalid RouterOS REST response'));
+            }
+            finish(() => resolve(parsed));
+          });
+        });
+        req.on('error', (e) => fail(new RestNetworkError(e.message)));
+        req.end(payload);
+      } catch (e) {
+        fail(new RestNetworkError((e as Error).message));
       }
     });
   });
 }
 export interface RestClient {
   list(path: string): Promise<Array<Record<string, unknown>>>;
-  add(path: string, fields: Record<string, unknown>): Promise<string | null>;
+  add(
+    path: string,
+    fields: Record<string, unknown>,
+    placeBefore?: string,
+  ): Promise<string | null>;
   set(path: string, id: string, fields: Record<string, unknown>): Promise<void>;
   remove(path: string, id: string): Promise<void>;
-  move(path: string, id: string, before: string): Promise<void>;
+  move(path: string, id: string, before?: string): Promise<void>;
   backup(name: string): Promise<void>;
 }
+export const isCredentialRefused = (e: unknown) => e instanceof RestBlockedError;
 export class RouterOsRest implements RestClient {
   constructor(
     private readonly host: string,
@@ -465,8 +544,9 @@ export class RouterOsRest implements RestClient {
     const v = await this.request(path);
     return Array.isArray(v) ? v as Array<Record<string, unknown>> : [];
   }
-  async add(path: string, fields: Record<string, unknown>) {
-    const v = await this.request(path, 'PUT', fields) as Record<string, unknown> | null;
+  async add(path: string, fields: Record<string, unknown>, placeBefore?: string) {
+    const body = placeBefore ? { ...fields, 'place-before': placeBefore } : fields;
+    const v = await this.request(path, 'PUT', body) as Record<string, unknown> | null;
     return v ? String(v['.id'] ?? v.id ?? '') || null : null;
   }
   async set(path: string, id: string, fields: Record<string, unknown>) {
@@ -475,8 +555,12 @@ export class RouterOsRest implements RestClient {
   async remove(path: string, id: string) {
     await this.request(`${path}/${encodeURIComponent(id)}`, 'DELETE');
   }
-  async move(path: string, id: string, before: string) {
-    await this.request(`${path}/move`, 'POST', { '.id': id, destination: before });
+  async move(path: string, id: string, before?: string) {
+    await this.request(
+      `${path}/move`,
+      'POST',
+      before ? { '.id': id, destination: before } : { '.id': id },
+    );
   }
   async backup(name: string) {
     await this.request('/system/backup/save', 'POST', { name });
@@ -594,7 +678,7 @@ export class MgmtVpnReconciler {
     } catch (e) {
       const message = (e as Error).message.slice(0, 500);
       await report(
-        message === 'tls pin mismatch' ? 'blocked' : 'unreachable',
+        message === 'tls pin mismatch' || isCredentialRefused(e) ? 'blocked' : 'unreachable',
         [],
         message,
         unregistered,
@@ -611,6 +695,11 @@ export class MgmtVpnReconciler {
         return;
       }
     }
+    const blocker = reconcileBlocker(hub.desired, snapshot);
+    if (blocker) {
+      await report('blocked', [], blocker, unregistered);
+      return;
+    }
     const plan = planReconcile(hub.desired, snapshot, hub.excludedNets ?? []);
     if (!plan.length) {
       await report('in_sync', [], null, unregistered);
@@ -624,32 +713,46 @@ export class MgmtVpnReconciler {
     try {
       const date = (this.options.now ?? (() => new Date()))().toISOString().slice(0, 10);
       const backup = `mns-mgmt-vpn-${date}`;
-      if (!(snapshot['/file'] ?? []).some((r) => r.name === backup || r.filename === backup)) {
-        await rest.backup(backup);
-      }
+      const files = snapshot['/file'] ?? [];
+      const hasBackup = files.some((r) =>
+        [backup, `${backup}.backup`].includes(String(r.name ?? r.filename ?? ''))
+      );
+      if (!hasBackup) await rest.backup(backup);
       for (const op of plan) {
+        if (op.action === 'move') continue;
         if (op.action === 'add') {
-          const id = await rest.add(op.path, op.fields ?? {});
+          const id = await rest.add(op.path, op.fields ?? {}, op.placeBefore);
           if (id) undo.unshift(() => rest.remove(op.path, id));
         } else if (op.action === 'set') {
           const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
           await rest.set(op.path, op.id!, op.fields ?? {});
-          if (old) undo.unshift(() => rest.set(op.path, op.id!, writable(op.fields ?? {}, old)));
+          if (old) {
+            const restore: Record<string, unknown> = {};
+            for (const key of Object.keys(op.fields ?? {})) restore[key] = old[key] ?? '';
+            undo.unshift(() => rest.set(op.path, op.id!, restore));
+          }
         } else if (op.action === 'remove') {
           const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
           await rest.remove(op.path, op.id!);
           if (old) {
             const restore = writableRow(op.path, old);
-            delete restore['.id'];
-            delete restore.id;
             undo.unshift(() => rest.add(op.path, restore).then(() => {}));
           }
-        } else {
-          const before = snapshot[op.path] ?? [];
-          const index = before.findIndex((row) => idOf(row) === op.id);
-          const restoreBefore = before[index + 1] ? idOf(before[index + 1]) : '';
-          await rest.move(op.path, op.id!, String(op.fields?.destination));
-          if (restoreBefore) undo.unshift(() => rest.move(op.path, op.id!, restoreBefore));
+        }
+      }
+      for (let pass = 0; pass < 3; pass++) {
+        const fresh: Record<string, Array<Record<string, unknown>>> = {};
+        for (const path of ['/ip/firewall/filter', '/ip/firewall/nat']) {
+          fresh[path] = await rest.list(path);
+        }
+        const moves = planMoves(renderDesired(hub.desired, fresh), fresh);
+        if (!moves.length) break;
+        for (const move of moves) {
+          const rows = await rest.list(move.path);
+          const index = rows.findIndex((row) => idOf(row) === move.id);
+          const next = index >= 0 && rows[index + 1] ? idOf(rows[index + 1]) : undefined;
+          await rest.move(move.path, move.id!, String(move.fields?.destination));
+          undo.unshift(() => rest.move(move.path, move.id!, next));
         }
       }
       const after: Record<string, Array<Record<string, unknown>>> = {};

@@ -1,11 +1,16 @@
-import { assert, assertEquals } from './assert.ts';
+import tls from 'node:tls';
+import { X509Certificate } from 'node:crypto';
+import { assert, assertEquals, assertNotIncludes } from './assert.ts';
+import { makeCertificate } from './routeros_mock.ts';
 import {
   digest,
   MgmtVpnReconciler,
   planReconcile,
   type ReconcileDesired,
+  type ReconcileHub,
   renderDesired,
   type RestClient,
+  RouterOsRest,
 } from '../src/controller/mgmt_vpn_reconcile.ts';
 
 const desired: ReconcileDesired = {
@@ -67,36 +72,127 @@ Deno.test('mgmt reconcile adopts a matching untagged peer and removes only tagge
   assert(!plan.some((op) => op.id === '*3'));
 });
 
-Deno.test('mgmt reconcile reports and rolls back a simulated REST failure', async () => {
-  const calls: string[] = [];
-  const client: RestClient = {
-    list: () => Promise.resolve([]),
-    add: (path) => {
-      calls.push(`add:${path}`);
-      if (calls.length > 2) return Promise.reject(new Error('simulated REST failure'));
-      return Promise.resolve('*new');
-    },
-    set: async () => {},
-    remove: (_path, id) => {
-      calls.push(`remove:${id}`);
-      return Promise.resolve();
-    },
-    move: async () => {},
-    backup: () => {
-      calls.push('backup');
-      return Promise.resolve();
-    },
-  };
+const BASE = 'MNSCloud: VPN de gerencia - suporte para equipamentos (tcp)';
+const ANCHOR = 'MNSCloud: VPN de gerencia - gerencia do concentrador pelo tunel';
+const TENANT = 'MNSCloud: VPN de gerencia - tenant';
+type Row = Record<string, unknown>;
+
+/** Simulated CHR: the REST semantics the reconciler uses (list, PUT add, PATCH, DELETE, POST move). */
+class FakeChr {
+  tables: Record<string, Row[]> = {};
+  writes: string[] = [];
+  seq = 100;
+  failOn?: (method: string, path: string) => boolean;
+  dropAdds?: (path: string, body: Row) => boolean;
+  constructor() {
+    this.tables['/interface/wireguard/peers'] = [];
+    this.tables['/ip/firewall/address-list'] = [
+      { '.id': '*A1', list: 'mgmt-support', address: '10.98.0.0/24', comment: 'base' },
+    ];
+    this.tables['/ip/firewall/filter'] = [
+      { '.id': '*F1', chain: 'forward', action: 'accept', comment: 'established' },
+      {
+        '.id': '*F2',
+        chain: 'forward',
+        action: 'accept',
+        protocol: 'tcp',
+        'dst-port': '22,443',
+        comment: BASE,
+      },
+      { '.id': '*F3', chain: 'input', action: 'accept', comment: ANCHOR },
+      { '.id': '*F4', chain: 'input', action: 'drop', comment: 'operator' },
+    ];
+    this.tables['/ip/firewall/nat'] = [
+      { '.id': '*N1', chain: 'srcnat', action: 'masquerade', comment: 'foreign 1' },
+      { '.id': '*N2', chain: 'srcnat', action: 'masquerade', comment: 'foreign 2' },
+    ];
+    this.tables['/file'] = [];
+    this.tables['/system/script'] = [{ '.id': '*S1', name: 'mnscloud-changelog', source: '' }];
+  }
+  order(path: string) {
+    return this.tables[path].map((r) => String(r.comment ?? r.name));
+  }
+  handle(method: string, rawPath: string, body: Row = {}): { status: number; json: unknown } {
+    const [path, query] = rawPath.split('?');
+    if (method !== 'GET') this.writes.push(`${method} ${path}`);
+    if (method !== 'GET' && this.failOn?.(method, path)) {
+      return { status: 500, json: { message: 'simulated failure' } };
+    }
+    if (method === 'POST' && path === '/system/backup/save') {
+      this.tables['/file'].push({ name: `${body.name}.backup` });
+      return { status: 200, json: [] };
+    }
+    if (method === 'GET') {
+      let rows = this.tables[path] ?? [];
+      if (query?.startsWith('name=')) rows = rows.filter((r) => r.name === query.slice(5));
+      return { status: 200, json: structuredClone(rows) };
+    }
+    if (method === 'POST' && path.endsWith('/move')) {
+      const table = this.tables[path.slice(0, -5)];
+      const from = table.findIndex((r) => r['.id'] === body['.id']);
+      const [row] = table.splice(from, 1);
+      const to = body.destination ? table.findIndex((r) => r['.id'] === body.destination) : -1;
+      if (to < 0) table.push(row);
+      else table.splice(to, 0, row);
+      return { status: 200, json: [] };
+    }
+    if (method === 'PUT') {
+      if (this.dropAdds?.(path, body)) return { status: 200, json: { '.id': '*GHOST' } };
+      const table = this.tables[path];
+      const { 'place-before': before, ...fields } = body;
+      const row: Row = { '.id': `*${(this.seq++).toString(16)}`, disabled: 'false', ...fields };
+      const at = before ? table.findIndex((r) => r['.id'] === before) : -1;
+      if (at < 0) table.push(row);
+      else table.splice(at, 0, row);
+      return { status: 201, json: row };
+    }
+    const slash = path.lastIndexOf('/');
+    const table = this.tables[path.slice(0, slash)];
+    const id = decodeURIComponent(path.slice(slash + 1));
+    const at = table?.findIndex((r) => r['.id'] === id) ?? -1;
+    if (at < 0) return { status: 404, json: { message: 'no such item' } };
+    if (method === 'PATCH') Object.assign(table[at], body);
+    else if (method === 'DELETE') table.splice(at, 1);
+    return { status: 200, json: {} };
+  }
+  client(): RestClient {
+    const call = (m: string, p: string, b?: Row) => {
+      const r = this.handle(m, p, b);
+      if (r.status >= 300) throw new Error(`HTTP ${r.status}`);
+      return r.json;
+    };
+    return {
+      list: (p) => Promise.resolve(call('GET', p) as Row[]),
+      add: (p, f, before) =>
+        Promise.resolve(
+          String((call('PUT', p, before ? { ...f, 'place-before': before } : f) as Row)['.id']),
+        ),
+      set: (p, id, f) => Promise.resolve(void call('PATCH', `${p}/${id}`, f)),
+      remove: (p, id) => Promise.resolve(void call('DELETE', `${p}/${id}`)),
+      move: (p, id, before) =>
+        Promise.resolve(void call('POST', `${p}/move`, { '.id': id, destination: before })),
+      backup: (name) => Promise.resolve(void call('POST', '/system/backup/save', { name })),
+    };
+  }
+}
+
+async function runHub(
+  chr: FakeChr,
+  mode: 'report' | 'apply',
+  extra: Partial<ReconcileHub> = {},
+  rest: RestClient = chr.client(),
+) {
   const reports: Record<string, unknown>[] = [];
+  const logs: string[] = [];
   const hub = {
     uuid: '5d1c1c1e-2b1e-4a53-8f3a-6a4f9c0a1b22',
-    mode: 'apply' as const,
+    mode,
     apiAddress: '10.98.0.1',
     apiTlsSha256: 'a'.repeat(64),
+    excludedNets: ['10.98.1.0/24'],
     desired,
     desiredDigest: await digest(desired),
-    deviceUuid: '5d1c1c1e-2b1e-4a53-8f3a-6a4f9c0a1b22',
-    credentialUuid: '5d1c1c1e-2b1e-4a53-8f3a-6a4f9c0a1b22',
+    ...extra,
   };
   await new MgmtVpnReconciler({
     api: {
@@ -107,10 +203,284 @@ Deno.test('mgmt reconcile reports and rolls back a simulated REST failure', asyn
         return Promise.resolve();
       },
     },
-    unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'memory-only' }),
-    rest: () => Promise.resolve(client),
-    log: () => {},
+    unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'p4ss-memory-only' }),
+    rest: () => Promise.resolve(rest),
+    log: (m) => logs.push(m),
+    now: () => new Date('2026-12-12T10:00:00Z'),
   }).sync(true);
+  return { reports, logs };
+}
+
+Deno.test('mgmt reconcile apply orders new rules before the anchors and converges', async () => {
+  const chr = new FakeChr();
+  const { reports, logs } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'applied', JSON.stringify(reports[0]));
+  const filter = chr.order('/ip/firewall/filter');
+  const idx = (c: string) => filter.findIndex((x) => x.includes(c));
+  assert(idx('platform (tcp)') < idx('platform (icmp)'));
+  assert(idx('platform (icmp)') < idx('gateway drop resto'));
+  assert(idx('gateway drop resto') < idx(BASE), 'forward tenant rules before the base rule');
+  assert(idx('gateway nao gerencia') < idx(ANCHOR), 'input drop before the anchor');
+  assertEquals(chr.order('/ip/firewall/nat')[0].startsWith(TENANT), true);
+  assertEquals(
+    chr.tables['/ip/firewall/nat'][0]['to-addresses'],
+    '10.98.0.254',
+  );
+  assert(chr.writes.some((w) => w.includes('backup')));
+  assertNotIncludes(JSON.stringify([reports, logs]), 'p4ss-memory-only');
+  // second run: nothing to do
+  const again = await runHub(chr, 'apply');
+  assertEquals(again.reports[0].result, 'in_sync');
+});
+
+Deno.test('mgmt reconcile moves misplaced tenant rows until the re-read plan is empty', async () => {
+  const chr = new FakeChr();
+  await runHub(chr, 'apply');
+  // push the tenant rules after the anchors, reversed
+  const table = chr.tables['/ip/firewall/filter'];
+  const tenant = table.filter((r) => String(r.comment).startsWith(TENANT)).reverse();
+  chr.tables['/ip/firewall/filter'] = [
+    ...table.filter((r) => !String(r.comment).startsWith(TENANT)),
+    ...tenant,
+  ];
+  chr.tables['/ip/firewall/nat'].push(chr.tables['/ip/firewall/nat'].shift()!);
+  chr.writes.length = 0;
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'applied', JSON.stringify(reports[0]));
+  assert(
+    chr.writes.every((w) => w.endsWith('/move') || w.includes('/system/script/')),
+    chr.writes.join(),
+  );
+  assertEquals((await runHub(chr, 'report')).reports[0].result, 'in_sync');
+});
+
+Deno.test('mgmt reconcile report mode never writes', async () => {
+  const chr = new FakeChr();
+  const { reports } = await runHub(chr, 'report');
+  assertEquals(reports[0].result, 'drift');
+  assertEquals(chr.writes.length, 0);
+  assert((reports[0].plan as unknown[]).length > 0);
+});
+
+Deno.test('mgmt reconcile blocks when the NAT address or base rule cannot be derived', async () => {
+  const chr = new FakeChr();
+  chr.tables['/ip/firewall/address-list'] = [];
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'blocked');
+  assertEquals(chr.writes.length, 0);
+  const noBase = new FakeChr();
+  noBase.tables['/ip/firewall/filter'] = [];
+  assertEquals((await runHub(noBase, 'apply')).reports[0].result, 'blocked');
+  const noPorts = new FakeChr();
+  noPorts.tables['/ip/firewall/filter'][1]['dst-port'] = '';
+  assertEquals(
+    (await runHub(noPorts, 'apply', { desired: { ...desired, deviceTcpPorts: undefined } }))
+      .reports[0].result,
+    'blocked',
+  );
+});
+
+Deno.test('mgmt reconcile rolls back and fails when the re-read plan is not empty', async () => {
+  const chr = new FakeChr();
+  const before = JSON.stringify(chr.tables);
+  chr.dropAdds = (path) => path === '/ip/firewall/nat';
+  const { reports } = await runHub(chr, 'apply');
   assertEquals(reports[0].result, 'failed');
-  assert(calls.includes('backup'));
+  assertEquals(JSON.stringify({ ...chr.tables, '/file': [] }), before);
+});
+
+Deno.test('mgmt reconcile rollback of a set restores old values and removes adds', async () => {
+  const chr = new FakeChr();
+  chr.tables['/interface/wireguard/peers'] = [{
+    '.id': '*P1',
+    interface: 'wg-mgmt',
+    'public-key': 'B'.repeat(43) + '=',
+    'allowed-address': '10.98.1.2/32,10.98.1.9/32',
+    disabled: 'false',
+  }];
+  chr.failOn = (method, path) => method === 'PUT' && path === '/ip/firewall/nat';
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'failed');
+  const peer = chr.tables['/interface/wireguard/peers'].find((r) => r['.id'] === '*P1')!;
+  assertEquals(peer.comment, '');
+  assertEquals(peer['allowed-address'], '10.98.1.2/32,10.98.1.9/32');
+  assertEquals(chr.tables['/interface/wireguard/peers'].length, 1);
+  assertEquals(chr.tables['/ip/firewall/filter'].length, 4);
+});
+
+Deno.test('mgmt reconcile only reports peers disabled with the string true', async () => {
+  const chr = new FakeChr();
+  chr.tables['/interface/wireguard/peers'] = [{
+    '.id': '*P9',
+    interface: 'wg-mgmt',
+    'public-key': 'Z'.repeat(43) + '=',
+    comment: 'MNSCloud: VPN de gestao - 10.98.1.50 old',
+    disabled: 'true',
+  }];
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'applied');
+  assertEquals(chr.tables['/interface/wireguard/peers'].some((r) => r['.id'] === '*P9'), true);
+  assertEquals((reports[0].unregistered as Row[])[0].disabled, true);
+});
+
+Deno.test('mgmt reconcile skips the daily backup when the .backup file exists', async () => {
+  const chr = new FakeChr();
+  chr.tables['/file'] = [{ name: 'mns-mgmt-vpn-2026-12-12.backup' }];
+  await runHub(chr, 'apply');
+  assert(!chr.writes.some((w) => w.includes('backup')));
+});
+
+Deno.test('mgmt reconcile preserves allowed addresses inside excluded nets', () => {
+  const snapshot = {
+    '/interface/wireguard/peers': [{
+      '.id': '*1',
+      interface: 'wg-mgmt',
+      'public-key': 'B'.repeat(43) + '=',
+      'allowed-address': '10.98.1.2/32,10.98.1.77/32,192.0.2.1/32',
+      comment: 'MNSCloud: VPN de gestao - 10.98.1.2 platform',
+    }],
+  };
+  const op = planReconcile(desired, snapshot, ['10.98.1.0/24'])
+    .find((x) => x.action === 'set' && x.id === '*1');
+  assertEquals(op?.fields?.['allowed-address'], '10.98.1.2/32,10.98.1.77/32');
+});
+
+// --- real TLS + HTTP exchange against a local server -------------------------------------------
+
+async function tlsServer(
+  handler: (socket: tls.TLSSocket, request: string) => void,
+) {
+  const cert = await makeCertificate();
+  const pin = new X509Certificate(cert.cert).fingerprint256.replaceAll(':', '').toLowerCase();
+  const received: string[] = [];
+  const server = tls.createServer({ cert: cert.cert, key: cert.key }, (socket) => {
+    let buffer = '';
+    socket.on('error', () => {});
+    socket.on('data', (chunk: Uint8Array) => {
+      buffer += new TextDecoder().decode(chunk);
+      received.push(buffer);
+      if (buffer.includes('\r\n\r\n')) handler(socket, buffer);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  return {
+    pin,
+    port,
+    received,
+    close: () => new Promise<void>((r) => server.close(() => r())),
+  };
+}
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+Deno.test('mgmt reconcile refuses a wrong TLS pin before any request byte', async () => {
+  const srv = await tlsServer((socket) => socket.end());
+  try {
+    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:secret'), 'b'.repeat(64));
+    let error = '';
+    try {
+      await rest.list('/ip/firewall/filter');
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    assertEquals(error, 'tls pin mismatch');
+    await pause(100);
+    assertEquals(srv.received.length, 0);
+  } finally {
+    await srv.close();
+  }
+});
+
+Deno.test('mgmt reconcile parses a split content-length body', async () => {
+  const srv = await tlsServer(async (socket) => {
+    const body = JSON.stringify([{ '.id': '*1', comment: 'one' }, { '.id': '*2' }]);
+    socket.write(
+      `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n`,
+    );
+    await pause(20);
+    socket.write(`\r\n${body.slice(0, 7)}`);
+    await pause(20);
+    socket.write(body.slice(7));
+    socket.end();
+  });
+  try {
+    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:secret'), srv.pin);
+    const rows = await rest.list('/ip/firewall/filter');
+    assertEquals(rows.length, 2);
+    assertMatchRequest(srv.received[0], 'GET /rest/ip/firewall/filter HTTP/1.1');
+    assertNotIncludes(srv.received[0], 'secret');
+  } finally {
+    await srv.close();
+  }
+});
+
+function assertMatchRequest(request: string, line: string) {
+  assert(request.startsWith(line), `request line: ${request.split('\r\n')[0]}`);
+}
+
+Deno.test('mgmt reconcile parses a chunked body split across writes', async () => {
+  const srv = await tlsServer(async (socket) => {
+    const body = JSON.stringify([{ '.id': '*1', comment: 'chunked' }]);
+    socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n');
+    await pause(20);
+    socket.write(`${(5).toString(16)}\r\n${body.slice(0, 5)}\r\n`);
+    await pause(20);
+    socket.write(`${(body.length - 5).toString(16)}\r\n${body.slice(5, 12)}`);
+    await pause(20);
+    socket.write(`${body.slice(12)}\r\n0\r\n\r\n`);
+    socket.end();
+  });
+  try {
+    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:p'), srv.pin);
+    const rows = await rest.list('/x');
+    assertEquals(rows[0].comment, 'chunked');
+  } finally {
+    await srv.close();
+  }
+});
+
+Deno.test('mgmt reconcile maps HTTP 401 to blocked and keeps errors short', async () => {
+  const srv = await tlsServer((socket) => {
+    const body = JSON.stringify({ message: 'invalid user name or password' });
+    socket.write(
+      `HTTP/1.1 401 Unauthorized\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`,
+    );
+    socket.end();
+  });
+  try {
+    const chr = new FakeChr();
+    const hub = { apiAddress: `127.0.0.1:${srv.port}`, apiTlsSha256: srv.pin };
+    const { pinnedRouterOsRest } = await import('../src/controller/mgmt_vpn_reconcile.ts');
+    const rest = await pinnedRouterOsRest(
+      { ...hub } as ReconcileHub,
+      { username: 'u', password: 'p4ss-memory-only' },
+    );
+    const { reports, logs } = await runHub(chr, 'apply', hub, rest);
+    assertEquals(reports[0].result, 'blocked');
+    assertEquals(reports[0].error, 'credential refused');
+    assertNotIncludes(JSON.stringify([reports, logs]), 'p4ss-memory-only');
+    assertNotIncludes(srv.received.join(''), 'p4ss-memory-only');
+  } finally {
+    await srv.close();
+  }
+});
+
+Deno.test('mgmt reconcile surfaces a short RouterOS error message', async () => {
+  const srv = await tlsServer((socket) => {
+    const body = JSON.stringify({ message: 'x'.repeat(500) });
+    socket.write(`HTTP/1.1 400 Bad Request\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+    socket.end();
+  });
+  try {
+    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:p'), srv.pin);
+    let error = '';
+    try {
+      await rest.list('/x');
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    assert(error.startsWith('RouterOS REST HTTP 400: ') && error.length <= 240, error);
+  } finally {
+    await srv.close();
+  }
 });
