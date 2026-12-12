@@ -10,6 +10,8 @@ const PEER = 'MNSCloud: VPN de gestao - ';
 const BASE_TCP_RULE = 'MNSCloud: VPN de gerencia - suporte para equipamentos (tcp)';
 const INPUT_ANCHOR = 'MNSCloud: VPN de gerencia - gerencia do concentrador pelo tunel';
 const HEX64 = /^[a-f0-9]{64}$/i;
+/** Plain code-unit order (the default sort order), stated explicitly. */
+const byCodeUnit = (a: string, b: string) => (a < b ? -1 : Number(a > b));
 export type ReconcileMode = 'off' | 'report' | 'apply';
 export type ReconcileResult =
   | 'in_sync'
@@ -65,7 +67,7 @@ function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value && typeof value === 'object') {
     return `{${
-      Object.keys(value as Record<string, unknown>).sort().map((k) =>
+      Object.keys(value as Record<string, unknown>).sort(byCodeUnit).map((k) =>
         `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`
       ).join(',')
     }}`;
@@ -77,7 +79,7 @@ export async function digest(value: unknown): Promise<string> {
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 const csv = (v: unknown) =>
-  String(v ?? '').split(',').map((x) => x.trim()).filter(Boolean).sort().join(',');
+  String(v ?? '').split(',').map((x) => x.trim()).filter(Boolean).sort(byCodeUnit).join(',');
 const same = (a: unknown, b: unknown, key: string) =>
   ['allowed-address', 'dst-port', 'to-addresses'].includes(key)
     ? csv(a) === csv(b)
@@ -122,7 +124,7 @@ function tenantObjects(
     },
   });
   for (const owner of d.owners ?? []) {
-    const addresses = [...(owner.addresses ?? owner.devices ?? [])].sort();
+    const addresses = [...(owner.addresses ?? owner.devices ?? [])].sort(byCodeUnit);
     for (const address of addresses) {
       out.push({
         path: '/ip/firewall/address-list',
@@ -537,7 +539,7 @@ export function peerPin(socket: tls.TLSSocket): string {
   const cert = socket.getPeerCertificate();
   const raw = cert?.raw as Uint8Array | undefined;
   if (raw && raw.length > 0) return createHash('sha256').update(raw).digest('hex');
-  return String(cert?.fingerprint256 ?? '').replaceAll(':', '').toLowerCase();
+  return String(cert?.fingerprint256 ?? '').replace(/:/g, '').toLowerCase();
 }
 
 export class RouterOsRest implements RestClient {

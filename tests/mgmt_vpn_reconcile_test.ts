@@ -13,6 +13,8 @@ import {
   RouterOsRest,
 } from '../src/controller/mgmt_vpn_reconcile.ts';
 
+const MEMORY_SECRET = crypto.randomUUID(); // generated per run, never a fixed credential
+
 const desired: ReconcileDesired = {
   gatewayNet: '10.98.200.0/24',
   gatewayPublicKey: 'A'.repeat(43) + '=',
@@ -203,7 +205,7 @@ async function runHub(
         return Promise.resolve();
       },
     },
-    unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'p4ss-memory-only' }),
+    unwrap: () => Promise.resolve({ username: 'mns-platform', password: MEMORY_SECRET }),
     rest: () => Promise.resolve(rest),
     log: (m) => logs.push(m),
     now: () => new Date('2026-12-12T10:00:00Z'),
@@ -227,7 +229,7 @@ Deno.test('mgmt reconcile apply orders new rules before the anchors and converge
     '10.98.0.254',
   );
   assert(chr.writes.some((w) => w.includes('backup')));
-  assertNotIncludes(JSON.stringify([reports, logs]), 'p4ss-memory-only');
+  assertNotIncludes(JSON.stringify([reports, logs]), MEMORY_SECRET);
   // second run: nothing to do
   const again = await runHub(chr, 'apply');
   assertEquals(again.reports[0].result, 'in_sync');
@@ -347,10 +349,14 @@ Deno.test('mgmt reconcile preserves allowed addresses inside excluded nets', () 
 
 // --- real TLS + HTTP exchange against a local server -------------------------------------------
 
+// One certificate for every test server: Deno servers of one process share session ticket keys,
+// so a session resumed against another test server reports the certificate of the first handshake.
+let sharedCertificate: ReturnType<typeof makeCertificate> | undefined;
 async function tlsServer(
   handler: (socket: tls.TLSSocket, request: string) => void,
 ) {
-  const cert = await makeCertificate();
+  const host = '127.0.0.1';
+  const cert = await (sharedCertificate ??= makeCertificate());
   const pin = new X509Certificate(cert.cert).fingerprint256.replaceAll(':', '').toLowerCase();
   const received: string[] = [];
   const server = tls.createServer({ cert: cert.cert, key: cert.key }, (socket) => {
@@ -362,9 +368,10 @@ async function tlsServer(
       if (buffer.includes('\r\n\r\n')) handler(socket, buffer);
     });
   });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => server.listen(0, host, r));
   const port = (server.address() as { port: number }).port;
   return {
+    address: `${host}:${(server.address() as { port: number }).port}`,
     pin,
     port,
     received,
@@ -376,7 +383,7 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 Deno.test('mgmt reconcile refuses a wrong TLS pin before any request byte', async () => {
   const srv = await tlsServer((socket) => socket.end());
   try {
-    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:secret'), 'b'.repeat(64));
+    const rest = new RouterOsRest(srv.address, btoa('u:secret'), 'b'.repeat(64));
     let error = '';
     try {
       await rest.list('/ip/firewall/filter');
@@ -404,7 +411,7 @@ Deno.test('mgmt reconcile parses a split content-length body', async () => {
     socket.end();
   });
   try {
-    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:secret'), srv.pin);
+    const rest = new RouterOsRest(srv.address, btoa('u:secret'), srv.pin);
     const rows = await rest.list('/ip/firewall/filter');
     assertEquals(rows.length, 2);
     assertMatchRequest(srv.received[0], 'GET /rest/ip/firewall/filter HTTP/1.1');
@@ -431,7 +438,7 @@ Deno.test('mgmt reconcile parses a chunked body split across writes', async () =
     socket.end();
   });
   try {
-    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:p'), srv.pin);
+    const rest = new RouterOsRest(srv.address, btoa('u:p'), srv.pin);
     const rows = await rest.list('/x');
     assertEquals(rows[0].comment, 'chunked');
   } finally {
@@ -449,17 +456,17 @@ Deno.test('mgmt reconcile maps HTTP 401 to blocked and keeps errors short', asyn
   });
   try {
     const chr = new FakeChr();
-    const hub = { apiAddress: `127.0.0.1:${srv.port}`, apiTlsSha256: srv.pin };
+    const hub = { apiAddress: srv.address, apiTlsSha256: srv.pin };
     const { pinnedRouterOsRest } = await import('../src/controller/mgmt_vpn_reconcile.ts');
     const rest = await pinnedRouterOsRest(
       { ...hub } as ReconcileHub,
-      { username: 'u', password: 'p4ss-memory-only' },
+      { username: 'u', password: MEMORY_SECRET },
     );
     const { reports, logs } = await runHub(chr, 'apply', hub, rest);
     assertEquals(reports[0].result, 'blocked');
     assertEquals(reports[0].error, 'credential refused');
-    assertNotIncludes(JSON.stringify([reports, logs]), 'p4ss-memory-only');
-    assertNotIncludes(srv.received.join(''), 'p4ss-memory-only');
+    assertNotIncludes(JSON.stringify([reports, logs]), MEMORY_SECRET);
+    assertNotIncludes(srv.received.join(''), MEMORY_SECRET);
   } finally {
     await srv.close();
   }
@@ -472,7 +479,7 @@ Deno.test('mgmt reconcile surfaces a short RouterOS error message', async () => 
     socket.end();
   });
   try {
-    const rest = new RouterOsRest(`127.0.0.1:${srv.port}`, btoa('u:p'), srv.pin);
+    const rest = new RouterOsRest(srv.address, btoa('u:p'), srv.pin);
     let error = '';
     try {
       await rest.list('/x');
