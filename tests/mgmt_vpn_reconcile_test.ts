@@ -183,6 +183,7 @@ async function runHub(
   mode: 'report' | 'apply',
   extra: Partial<ReconcileHub> = {},
   rest: RestClient = chr.client(),
+  credential: () => Promise<{ wrapToken: string }> = () => Promise.resolve({ wrapToken: 'wrap' }),
 ) {
   const reports: Record<string, unknown>[] = [];
   const logs: string[] = [];
@@ -199,7 +200,7 @@ async function runHub(
   await new MgmtVpnReconciler({
     api: {
       mgmtVpnReconcile: () => Promise.resolve({ hub }),
-      mgmtVpnReconcileCredential: () => Promise.resolve({ wrapToken: 'wrap' }),
+      mgmtVpnReconcileCredential: credential,
       mgmtVpnReconcileReport: (body) => {
         reports.push(body);
         return Promise.resolve();
@@ -212,6 +213,19 @@ async function runHub(
   }).sync(true);
   return { reports, logs };
 }
+
+Deno.test('mgmt reconcile reports blocked when the credential is not configured (409)', async () => {
+  const chr = new FakeChr();
+  const rejected = (status: number) => () =>
+    Promise.reject(Object.assign(new Error(`HTTP ${status}`), { status }));
+  const missing = await runHub(chr, 'report', {}, chr.client(), rejected(409));
+  assertEquals(missing.reports.length, 1);
+  assertEquals(missing.reports[0].result, 'blocked');
+  assertEquals(missing.reports[0].error, 'Reconcile credential is not configured');
+  const transient = await runHub(chr, 'report', {}, chr.client(), rejected(503));
+  assertEquals(transient.reports.length, 0, 'a transient failure is retried, not reported');
+  assertEquals(chr.writes.length, 0);
+});
 
 Deno.test('mgmt reconcile apply orders new rules before the anchors and converges', async () => {
   const chr = new FakeChr();

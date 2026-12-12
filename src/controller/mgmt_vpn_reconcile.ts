@@ -668,6 +668,11 @@ export class MgmtVpnReconciler {
       this.options.log(
         `management VPN credential API failed: ${(e as Error).message.slice(0, 200)}`,
       );
+      // 409: the hub has no platform device or primary password credential. Report it so the
+      // master sees why nothing happens; other failures are transient and retried silently.
+      if ((e as { status?: unknown }).status === 409) {
+        await report('blocked', [], 'Reconcile credential is not configured');
+      }
       return;
     }
     try {
