@@ -82,11 +82,11 @@ export class RuntimeApi implements SessionApi, ConnectorRuntimeApi {
     return this.cp.call<unknown>('GET', '/mgmt-vpn/reconcile');
   }
 
-  mgmtVpnReconcileCredential(body: { deviceUuid: string; credentialUuid: string }) {
+  mgmtVpnReconcileCredential() {
     return this.cp.call<{ wrapToken: string; ttlSeconds: number }>(
       'POST',
       '/mgmt-vpn/reconcile/credential',
-      body,
+      undefined,
     );
   }
 

@@ -42,12 +42,14 @@ Deno.test('mgmt reconcile adopts a matching untagged peer and removes only tagge
     '/interface/wireguard/peers': [
       {
         '.id': '*1',
+        interface: 'wg-mgmt',
         'public-key': 'B'.repeat(43) + '=',
         'allowed-address': '10.98.1.2/32,10.98.1.9/32',
         comment: '',
       },
       {
         '.id': '*2',
+        interface: 'wg-mgmt',
         'public-key': 'C'.repeat(43) + '=',
         comment: 'MNSCloud: VPN de gestao - 10.98.1.3 platform',
       },

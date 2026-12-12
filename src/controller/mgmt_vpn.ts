@@ -256,6 +256,7 @@ export class MgmtVpn implements MgmtGate {
   #reportedKey: string | null = null;
   #chain: Promise<unknown> = Promise.resolve();
   #timer: ReturnType<typeof setInterval> | null = null;
+  #reconcileRunning = false;
   #lastError = '';
   error: string | null = null;
 
@@ -378,7 +379,16 @@ export class MgmtVpn implements MgmtGate {
     }
     this.#applied = desired;
     await this.#setNft(desired.hub.mgmtNet);
-    await this.options.reconcile?.sync();
+    if (this.options.reconcile && !this.#reconcileRunning) {
+      this.#reconcileRunning = true;
+      void this.options.reconcile.sync().catch((error) => {
+        this.options.log(
+          `management VPN reconcile failed: ${(error as Error).message.slice(0, 200)}`,
+        );
+      }).finally(() => {
+        this.#reconcileRunning = false;
+      });
+    }
   }
 
   /** Runs the commands in order: each one depends on the previous (interface, then keys, ...). */
