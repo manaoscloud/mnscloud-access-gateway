@@ -78,6 +78,22 @@ export class RuntimeApi implements SessionApi, ConnectorRuntimeApi {
     await this.cp.call('POST', '/mgmt-vpn/key', { publicKey });
   }
 
+  mgmtVpnReconcile() {
+    return this.cp.call<unknown>('GET', '/mgmt-vpn/reconcile');
+  }
+
+  mgmtVpnReconcileCredential(body: { deviceUuid: string; credentialUuid: string }) {
+    return this.cp.call<{ wrapToken: string; ttlSeconds: number }>(
+      'POST',
+      '/mgmt-vpn/reconcile/credential',
+      body,
+    );
+  }
+
+  async mgmtVpnReconcileReport(body: Record<string, unknown>) {
+    await this.cp.call('POST', '/mgmt-vpn/reconcile/report', body);
+  }
+
   heartbeat(body: Record<string, unknown>) {
     return this.cp.call<{ configDigest: string; drain: boolean }>('POST', '/heartbeat', body);
   }

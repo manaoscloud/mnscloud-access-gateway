@@ -131,6 +131,28 @@ or `{ "state": "failed" }`. The certificate is public: nginx pins it for the edg
 - `edgeSources` empty means the listener accepts nobody (fail-closed).
 - `sessionNetwork`, `capacity`, `sandbox` are optional (defaults shown).
 
+## 11. Management VPN reconciliation
+
+The controller uses the already-established management WireGuard tunnel to reconcile a configured
+RouterOS 7 hub. `GET /mgmt-vpn/reconcile` returns `{ "hub": null }` or `{ "hub": { "uuid",
+"mode": "off | report | apply", "apiAddress", "apiTlsSha256", "excludedNets", "desired",
+"desiredDigest" } }`. The desired object contains the gateway, tenant owners and registered
+WireGuard peers; its digest is SHA-256 of canonical JSON with sorted object keys.
+
+When the hub is configured, `POST /mgmt-vpn/reconcile/credential` receives `{ "deviceUuid",
+"credentialUuid" }` and returns a single-use `{ "wrapToken", "ttlSeconds" }`. The gateway unwraps
+it through OpenVault and keeps the username/password only in memory. It connects to
+`https://<apiAddress>/rest` with Basic authentication and a 15-second request timeout. Deno does
+not expose the peer certificate from `fetch`: the gateway first performs an `openssl s_client`
+handshake, hashes the leaf DER, compares it with `apiTlsSha256`, then uses that leaf as the sole CA
+for the HTTPS client. A pin mismatch or certificate failure is rejected before any REST request.
+
+Only objects tagged `MNSCloud: VPN de gerencia - tenant` or
+`MNSCloud: VPN de gestao -` are managed. `report` records `in_sync` or `drift`; `apply` backs up
+the hub and applies the ordered plan. The result is sent to `POST /mgmt-vpn/reconcile/report` with
+`hubUuid`, mode, desired and plan digests, result, a secret-free plan, unregistered peers and an
+error capped at 500 characters. Unmanaged RouterOS objects are never modified.
+
 ## 3. `GET /assignments?cursor=<opaque>&wait=<seconds>&free=<slots>`
 
 Long poll (the API holds the request up to `wait` seconds, max 25, and answers at once when there is
