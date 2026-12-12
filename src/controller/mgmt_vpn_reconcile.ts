@@ -1,5 +1,6 @@
 // RouterOS 7 REST reconciliation for the management-VPN hub. Only MNSCloud-tagged objects are
 // writable. TLS is pinned on the socket before the first HTTP byte is written.
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import tls from 'node:tls';
 import { cidrContains, cidrOffset, formatAddress, parseAddress, parseCidr } from '../shared/ip.ts';
@@ -465,8 +466,8 @@ function requestOnPinnedSocket(
     );
     socket.on('error', (e) => fail(new RestNetworkError(e.message)));
     socket.once('secureConnect', () => {
-      const actual = String(socket.getPeerCertificate()?.fingerprint256 ?? '').replaceAll(':', '')
-        .toLowerCase();
+      const actual = peerPin(socket);
+      if (!actual) return fail(new Error('tls certificate unavailable'));
       if (actual !== pin.toLowerCase()) return fail(new Error('tls pin mismatch'));
       const payload = body === undefined ? undefined : JSON.stringify(body);
       try {
@@ -531,6 +532,14 @@ export interface RestClient {
   backup(name: string): Promise<void>;
 }
 export const isCredentialRefused = (e: unknown) => e instanceof RestBlockedError;
+/** SHA-256 of the peer leaf certificate of this very connection (lowercase hex), or '' when absent. */
+export function peerPin(socket: tls.TLSSocket): string {
+  const cert = socket.getPeerCertificate();
+  const raw = cert?.raw as Uint8Array | undefined;
+  if (raw && raw.length > 0) return createHash('sha256').update(raw).digest('hex');
+  return String(cert?.fingerprint256 ?? '').replaceAll(':', '').toLowerCase();
+}
+
 export class RouterOsRest implements RestClient {
   constructor(
     private readonly host: string,
