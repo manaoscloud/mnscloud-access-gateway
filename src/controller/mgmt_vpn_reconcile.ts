@@ -532,6 +532,7 @@ export interface RestClient {
   remove(path: string, id: string): Promise<void>;
   move(path: string, id: string, before?: string): Promise<void>;
   backup(name: string): Promise<void>;
+  exportConfig(name: string): Promise<void>;
 }
 export const isCredentialRefused = (e: unknown) => e instanceof RestBlockedError;
 /** SHA-256 of the peer leaf certificate of this very connection (lowercase hex), or '' when absent. */
@@ -540,6 +541,19 @@ export function peerPin(socket: tls.TLSSocket): string {
   const raw = cert?.raw as Uint8Array | undefined;
   if (raw && raw.length > 0) return createHash('sha256').update(raw).digest('hex');
   return String(cert?.fingerprint256 ?? '').replace(/:/g, '').toLowerCase();
+}
+
+// RouterOS refuses /system/backup/save over REST to a user without the 'policy' policy, which the
+// reconcile user never gets (it could edit users). The export keeps the same rollback copy
+// (/export needs only read and ftp); when both are refused nothing is applied.
+const PERMISSION_DENIED = /not enough permissions|not allowed/i;
+async function saveDailyBackup(rest: RestClient, name: string): Promise<void> {
+  try {
+    await rest.backup(name);
+  } catch (e) {
+    if (!PERMISSION_DENIED.test((e as Error).message)) throw e;
+    await rest.exportConfig(name);
+  }
 }
 
 export class RouterOsRest implements RestClient {
@@ -575,6 +589,9 @@ export class RouterOsRest implements RestClient {
   }
   async backup(name: string) {
     await this.request('/system/backup/save', 'POST', { name });
+  }
+  async exportConfig(name: string) {
+    await this.request('/export', 'POST', { file: name });
   }
 }
 export function pinnedRouterOsRest(
@@ -736,9 +753,9 @@ export class MgmtVpnReconciler {
       const backup = `mns-mgmt-vpn-${date}`;
       const files = snapshot['/file'] ?? [];
       const hasBackup = files.some((r) =>
-        [backup, `${backup}.backup`].includes(String(r.name ?? r.filename ?? ''))
+        [backup, `${backup}.backup`, `${backup}.rsc`].includes(String(r.name ?? r.filename ?? ''))
       );
-      if (!hasBackup) await rest.backup(backup);
+      if (!hasBackup) await saveDailyBackup(rest, backup);
       for (const op of plan) {
         if (op.action === 'move') continue;
         if (op.action === 'add') {

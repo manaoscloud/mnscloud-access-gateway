@@ -85,6 +85,7 @@ class FakeChr {
   writes: string[] = [];
   seq = 100;
   failOn?: (method: string, path: string) => boolean;
+  failMessage = 'simulated failure';
   dropAdds?: (path: string, body: Row) => boolean;
   constructor() {
     this.tables['/interface/wireguard/peers'] = [];
@@ -118,7 +119,11 @@ class FakeChr {
     const [path, query] = rawPath.split('?');
     if (method !== 'GET') this.writes.push(`${method} ${path}`);
     if (method !== 'GET' && this.failOn?.(method, path)) {
-      return { status: 500, json: { message: 'simulated failure' } };
+      return { status: 500, json: { message: this.failMessage } };
+    }
+    if (method === 'POST' && path === '/export') {
+      this.tables['/file'].push({ name: `${body.file}.rsc` });
+      return { status: 200, json: [] };
     }
     if (method === 'POST' && path === '/system/backup/save') {
       this.tables['/file'].push({ name: `${body.name}.backup` });
@@ -160,7 +165,9 @@ class FakeChr {
   client(): RestClient {
     const call = (m: string, p: string, b?: Row) => {
       const r = this.handle(m, p, b);
-      if (r.status >= 300) throw new Error(`HTTP ${r.status}`);
+      if (r.status >= 300) {
+        throw new Error(`HTTP ${r.status}: ${(r.json as { message?: string }).message ?? ''}`);
+      }
       return r.json;
     };
     return {
@@ -174,6 +181,7 @@ class FakeChr {
       move: (p, id, before) =>
         Promise.resolve(void call('POST', `${p}/move`, { '.id': id, destination: before })),
       backup: (name) => Promise.resolve(void call('POST', '/system/backup/save', { name })),
+      exportConfig: (name) => Promise.resolve(void call('POST', '/export', { file: name })),
     };
   }
 }
@@ -379,6 +387,41 @@ Deno.test('mgmt reconcile skips the daily backup when the .backup file exists', 
   chr.tables['/file'] = [{ name: 'mns-mgmt-vpn-2026-12-12.backup' }];
   await runHub(chr, 'apply');
   assert(!chr.writes.some((w) => w.includes('backup')));
+});
+
+Deno.test('mgmt reconcile exports the config when RouterOS refuses the backup', async () => {
+  const chr = new FakeChr();
+  chr.failOn = (method, path) => method === 'POST' && path === '/system/backup/save';
+  chr.failMessage = 'not enough permissions (9)';
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'applied');
+  assert(chr.writes.includes('POST /export'));
+  assert(chr.tables['/file'].some((r) => r.name === 'mns-mgmt-vpn-2026-12-12.rsc'));
+});
+
+Deno.test('mgmt reconcile applies nothing when backup and export are refused', async () => {
+  const chr = new FakeChr();
+  chr.failOn = (method, path) =>
+    method === 'POST' && (path === '/system/backup/save' || path === '/export');
+  chr.failMessage = 'not enough permissions (9)';
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'failed');
+  assert(!chr.writes.some((w) => w.startsWith('PATCH') || w.startsWith('PUT')));
+});
+
+Deno.test('mgmt reconcile does not export after a backup failure other than permissions', async () => {
+  const chr = new FakeChr();
+  chr.failOn = (method, path) => method === 'POST' && path === '/system/backup/save';
+  const { reports } = await runHub(chr, 'apply');
+  assertEquals(reports[0].result, 'failed');
+  assert(!chr.writes.includes('POST /export'));
+});
+
+Deno.test('mgmt reconcile skips the daily backup when the .rsc export exists', async () => {
+  const chr = new FakeChr();
+  chr.tables['/file'] = [{ name: 'mns-mgmt-vpn-2026-12-12.rsc' }];
+  await runHub(chr, 'apply');
+  assert(!chr.writes.some((w) => w.includes('backup') || w.includes('export')));
 });
 
 Deno.test('mgmt reconcile preserves allowed addresses inside excluded nets', () => {
