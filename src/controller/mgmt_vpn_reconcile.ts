@@ -212,7 +212,7 @@ function peerObjects(d: ReconcileDesired) {
 const pppPrefix = PEER;
 function pppObjects(d: ReconcileDesired) {
   return (d.peers ?? []).filter((p) =>
-    p.protocol === 'sstp' && p.name && p.secretVersion !== undefined
+    p.protocol === 'sstp' && p.name && (p.secretVersion ?? 0) > 0
   )
     .map((p) => ({
       path: '/ppp/secret',
@@ -322,10 +322,12 @@ function unregisteredPeers(
     disabled: isTrue(row.disabled),
   }));
   const secrets = (snapshot['/ppp/secret'] ?? []).filter((row) =>
-    isTrue(row.disabled) || !String(row.comment ?? '').startsWith(pppPrefix)
+    (String(row.service ?? '') === 'sstp' || String(row.service ?? '') === 'any') &&
+    (isTrue(row.disabled) || !String(row.comment ?? '').startsWith(pppPrefix))
   ).map((row) => ({
     id: idOf(row),
     name: String(row.name ?? ''),
+    service: String(row.service ?? ''),
     comment: String(row.comment ?? ''),
     disabled: isTrue(row.disabled),
   }));
@@ -398,6 +400,37 @@ export function reconcileBlocker(
   }
   if (!natAddress(snapshot)) return 'mgmt-support address list missing; NAT address unknown';
   if ((d.deviceTcpPorts ?? basePorts(snapshot)).length === 0) return 'device tcp ports unknown';
+  const managedSstp = (d.peers ?? []).some((p) =>
+    p.protocol === 'sstp' && (p.secretVersion ?? 0) > 0
+  );
+  if (managedSstp && !(snapshot['/ppp/profile'] ?? []).some((r) => r.name === 'mns-mgmt-sstp')) {
+    return 'mns-mgmt-sstp profile missing';
+  }
+  return null;
+}
+
+function pppNameConflict(
+  d: ReconcileDesired,
+  snapshot: Record<string, Array<Record<string, unknown>>>,
+): boolean {
+  const names = new Set(pppObjects(d).map((p) => String(p.fields.name)));
+  return (snapshot['/ppp/secret'] ?? []).some((row) =>
+    names.has(String(row.name ?? '')) && !String(row.comment ?? '').startsWith(pppPrefix) &&
+    (String(row.service ?? '') === 'sstp' || String(row.service ?? '') === 'any')
+  );
+}
+
+function removalRollbackBlocker(
+  plan: ReconcileOperation[],
+  snapshot: Record<string, Array<Record<string, unknown>>>,
+): string | null {
+  for (const op of plan) {
+    if (op.action !== 'remove' || op.path !== '/ppp/secret') continue;
+    const row = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
+    if (row && !String(row.password ?? '')) {
+      return 'refusing SSTP secret removal because its password is unavailable for rollback';
+    }
+  }
   return null;
 }
 
@@ -406,7 +439,15 @@ export function planReconcile(
   snapshot: Record<string, Array<Record<string, unknown>>>,
   excludedNets: string[] = [],
 ): ReconcileOperation[] {
-  const wanted = renderDesired(d, snapshot);
+  const conflictingNames = new Set(
+    (snapshot['/ppp/secret'] ?? []).filter((row) =>
+      (String(row.service ?? '') === 'sstp' || String(row.service ?? '') === 'any') &&
+      !String(row.comment ?? '').startsWith(pppPrefix)
+    ).map((row) => String(row.name ?? '')),
+  );
+  const wanted = renderDesired(d, snapshot).filter((item) =>
+    item.path !== '/ppp/secret' || !conflictingNames.has(String(item.fields.name))
+  );
   const operations: ReconcileOperation[] = [];
   const peers = (snapshot['/interface/wireguard/peers'] ?? []).filter((r) =>
     r.interface === 'wg-mgmt'
@@ -464,7 +505,16 @@ export function planReconcile(
         !path.startsWith('/ip/firewall/')
       ) continue;
       const comment = String(row.comment ?? '');
-      if (!comment.startsWith(TENANT) && !comment.startsWith(PEER)) continue;
+      const managed = path === '/ppp/secret'
+        ? comment.startsWith(PEER)
+        : comment.startsWith(TENANT) || comment.startsWith(PEER);
+      if (!managed) continue;
+      if (
+        path === '/ppp/secret' &&
+        (d.peers ?? []).some((p) =>
+          p.protocol === 'sstp' && (p.secretVersion ?? 0) <= 0 && p.name === row.name
+        )
+      ) continue;
       const wantedRow = wanted.some((item) => item.path === path && identity(item, row));
       if (
         !wantedRow && !isTrue(row.disabled) &&
@@ -759,6 +809,7 @@ export class MgmtVpnReconciler {
         const path of [
           '/interface/wireguard/peers',
           '/ppp/secret',
+          '/ppp/profile',
           '/ip/firewall/address-list',
           '/ip/firewall/filter',
           '/ip/firewall/nat',
@@ -781,10 +832,22 @@ export class MgmtVpnReconciler {
       const prefixed = (snapshot['/interface/wireguard/peers'] ?? []).some((row) =>
         row.interface === 'wg-mgmt' && String(row.comment ?? '').startsWith(PEER)
       );
-      if (prefixed) {
+      const prefixedPpp = (snapshot['/ppp/secret'] ?? []).some((row) =>
+        String(row.comment ?? '').startsWith(PEER)
+      );
+      if (prefixed || prefixedPpp) {
         await report('blocked', [], 'desired.peers is empty; refusing peer removal', unregistered);
         return;
       }
+    }
+    if (pppNameConflict(hub.desired, snapshot)) {
+      await report(
+        'blocked',
+        [],
+        'conflicting PPP secret name without MNSCloud prefix',
+        unregistered,
+      );
+      return;
     }
     const blocker = reconcileBlocker(hub.desired, snapshot);
     if (blocker) {
@@ -798,6 +861,11 @@ export class MgmtVpnReconciler {
     }
     if (hub.mode === 'report') {
       await report('drift', plan, null, unregistered);
+      return;
+    }
+    const removalBlocker = removalRollbackBlocker(plan, snapshot);
+    if (removalBlocker) {
+      await report('blocked', [], removalBlocker, unregistered);
       return;
     }
     const undo: Array<() => Promise<void>> = [];
@@ -837,7 +905,12 @@ export class MgmtVpnReconciler {
           await rest.set(op.path, op.id!, fields);
           if (old) {
             const restore: Record<string, unknown> = {};
-            for (const key of Object.keys(fields)) restore[key] = old[key] ?? '';
+            for (const key of Object.keys(fields)) {
+              // RouterOS may omit password from a read; never turn that omission into an
+              // explicit empty password during rollback.
+              if (key === 'password' && !(key in old)) continue;
+              restore[key] = old[key] ?? '';
+            }
             undo.unshift(() => rest.set(op.path, op.id!, restore));
           }
         } else if (op.action === 'remove') {
@@ -869,6 +942,7 @@ export class MgmtVpnReconciler {
         const path of [
           '/interface/wireguard/peers',
           '/ppp/secret',
+          '/ppp/profile',
           '/ip/firewall/address-list',
           '/ip/firewall/filter',
           '/ip/firewall/nat',
