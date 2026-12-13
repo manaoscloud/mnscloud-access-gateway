@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import http from 'node:http';
 import tls from 'node:tls';
 import { cidrContains, cidrOffset, formatAddress, parseAddress, parseCidr } from '../shared/ip.ts';
+import { probeSshBanners, type SshProbeResult } from './mgmt_vpn_probe.ts';
 
 const TENANT = 'MNSCloud: VPN de gerencia - tenant';
 const PEER = 'MNSCloud: VPN de gestao - ';
@@ -58,6 +59,7 @@ export interface ReconcileApi {
   mgmtVpnReconcileCredential(): Promise<{ wrapToken: string; username?: string | null }>;
   mgmtVpnReconcilePeerSecret(addressUuid: string): Promise<{ wrapToken: string }>;
   mgmtVpnReconcileReport(body: Record<string, unknown>): Promise<void>;
+  mgmtVpnReconcileState?(body: Record<string, unknown>): Promise<void>;
 }
 export interface ReconcileCredential {
   username?: string;
@@ -723,11 +725,107 @@ export interface ReconcileOptions {
   log: (message: string) => void;
   now?: () => Date;
 }
+
+export interface ReconcileStateTarget {
+  addressUuid: string;
+  address: string;
+  protocol: 'wireguard' | 'sstp' | 'proxied';
+  publicKey?: string | null;
+  peerName?: string | null;
+  viaUuid?: string | null;
+  sshPort: number;
+}
+
+const STATE_INTERVAL_MS = 120000;
+const HANDSHAKE_MAX_AGE_MS = 180000;
+const SSH_RECHECK_MS = 600000;
+
+function durationMs(value: unknown): number | null {
+  if (typeof value !== 'string' || !value) return null;
+  const parts = /^(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$/.exec(
+    value,
+  );
+  if (!parts?.slice(1).some(Boolean)) return null;
+  return (Number(parts[1] ?? 0) * 604800000) + (Number(parts[2] ?? 0) * 86400000) +
+    (Number(parts[3] ?? 0) * 3600000) + (Number(parts[4] ?? 0) * 60000) +
+    (Number(parts[5] ?? 0) * 1000) + Number(parts[6] ?? 0);
+}
+
+export function handshakeAt(value: unknown, now: Date): string | null {
+  const age = durationMs(value);
+  return age === null ? null : new Date(now.getTime() - age).toISOString();
+}
+
+type StateMemory = { checkedAt: number; result: SshProbeResult; identity: string };
+
+function nonNegativeInteger(value: unknown): number | null {
+  const number = typeof value === 'number' ? value : Number(value);
+  return Number.isSafeInteger(number) && number >= 0 ? number : null;
+}
+
+function stateIdentity(target: ReconcileStateTarget): string {
+  return `${target.protocol}:${target.publicKey ?? target.peerName ?? target.viaUuid ?? ''}`;
+}
+function text(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+}
+
+function peerEndpoint(
+  peer: Record<string, unknown> | undefined,
+  session: Record<string, unknown> | undefined,
+): string | null {
+  const address = text(peer?.['current-endpoint-address']);
+  if (address) {
+    const port = text(peer?.['current-endpoint-port']);
+    return port ? `${address}:${port}` : address;
+  }
+  return text(session?.['caller-id']) || null;
+}
+
+function observeTarget(
+  target: ReconcileStateTarget,
+  wireguard: Array<Record<string, unknown>>,
+  active: Array<Record<string, unknown>>,
+  now: Date,
+) {
+  const peer = target.protocol === 'wireguard'
+    ? wireguard.find((row) => row['public-key'] === target.publicKey)
+    : undefined;
+  const session = target.protocol === 'sstp'
+    ? active.find((row) => row.service === 'sstp' && row.name === target.peerName)
+    : undefined;
+  const handshake = peer ? handshakeAt(peer['last-handshake'], now) : null;
+  let isUp = false;
+  if (target.protocol === 'wireguard' && handshake !== null) {
+    isUp = now.getTime() - Date.parse(handshake) <= HANDSHAKE_MAX_AGE_MS;
+  } else if (target.protocol === 'sstp') {
+    isUp = !!session;
+  }
+  return {
+    target,
+    handshake,
+    active: target.protocol === 'sstp' ? !!session : null,
+    isUp,
+    rxBytes: peer ? nonNegativeInteger(peer.rx) : null,
+    txBytes: peer ? nonNegativeInteger(peer.tx) : null,
+    endpoint: peerEndpoint(peer, session),
+  };
+}
 export class MgmtVpnReconciler {
   #lastDigest = '';
   #lastRun = 0;
   #running = false;
+  #stateTimer: ReturnType<typeof setInterval> | null = null;
+  readonly #stateMemory = new Map<string, StateMemory>();
   constructor(private readonly options: ReconcileOptions) {}
+  start(intervalMs = STATE_INTERVAL_MS) {
+    void this.stateSync();
+    this.#stateTimer = setInterval(() => void this.stateSync(), intervalMs);
+  }
+  stop() {
+    if (this.#stateTimer) clearInterval(this.#stateTimer);
+    this.#stateTimer = null;
+  }
   async sync(force = false): Promise<void> {
     if (this.#running) return;
     this.#running = true;
@@ -735,6 +833,110 @@ export class MgmtVpnReconciler {
       await this.#run(force);
     } finally {
       this.#running = false;
+    }
+  }
+
+  async stateSync(): Promise<void> {
+    if (this.#running) return;
+    this.#running = true;
+    try {
+      await this.#runState();
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  async #runState() {
+    const api = this.options.api;
+    if (!api.mgmtVpnReconcileState) return;
+    let raw: unknown;
+    try {
+      raw = await this.options.api.mgmtVpnReconcile();
+    } catch (e) {
+      this.options.log(`management VPN state API failed: ${(e as Error).message.slice(0, 200)}`);
+      return;
+    }
+    const hub = (raw as { hub?: ReconcileHub & { stateTargets?: ReconcileStateTarget[] } } | null)
+      ?.hub;
+    if (!hub || hub.mode === 'off' || !Array.isArray(hub.stateTargets)) return;
+    let rest: RestClient;
+    try {
+      const issued = await this.options.api.mgmtVpnReconcileCredential();
+      const unwrapped = await this.options.unwrap(issued.wrapToken);
+      const credential = {
+        ...unwrapped,
+        username: unwrapped.username || issued.username || undefined,
+      };
+      if (!credential.username || !credential.password) throw new Error('Invalid state credential');
+      rest = await this.options.rest(hub, credential);
+    } catch (e) {
+      this.options.log(`management VPN state read failed: ${(e as Error).message.slice(0, 200)}`);
+      return;
+    }
+    const now = (this.options.now ?? (() => new Date()))();
+    let wireguard: Array<Record<string, unknown>>;
+    let active: Array<Record<string, unknown>>;
+    try {
+      wireguard = await rest.list('/interface/wireguard/peers');
+      active = await rest.list('/ppp/active').catch((e) => {
+        this.options.log(
+          `management VPN PPP state read failed: ${(e as Error).message.slice(0, 200)}`,
+        );
+        return [];
+      });
+    } catch (e) {
+      this.options.log(`management VPN state read failed: ${(e as Error).message.slice(0, 200)}`);
+      return;
+    }
+    const targets = hub.stateTargets;
+    const known = new Set(targets.map((target) => target.addressUuid));
+    for (const id of this.#stateMemory.keys()) {
+      if (!known.has(id)) this.#stateMemory.delete(id);
+    }
+    const observations = targets.map((target) => observeTarget(target, wireguard, active, now));
+    const upById = new Map(observations.map((item) => [item.target.addressUuid, item.isUp]));
+    for (const item of observations) {
+      if (item.target.protocol === 'proxied') {
+        item.isUp = !!item.target.viaUuid && upById.get(item.target.viaUuid) === true;
+      }
+    }
+    const probes = observations.filter((item) => item.isUp)
+      .filter((item) => {
+        const identity = stateIdentity(item.target);
+        const prior = this.#stateMemory.get(item.target.addressUuid);
+        return !prior || prior.identity !== identity ||
+          now.getTime() - prior.checkedAt >= SSH_RECHECK_MS;
+      });
+    const probeResults = await probeSshBanners(
+      probes.map((item) => ({ address: item.target.address, port: item.target.sshPort })),
+    );
+    probes.forEach((item, index) => {
+      this.#stateMemory.set(item.target.addressUuid, {
+        checkedAt: now.getTime(),
+        result: probeResults[index],
+        identity: stateIdentity(item.target),
+      });
+    });
+    const peers = observations.map((item) => {
+      const memory = this.#stateMemory.get(item.target.addressUuid);
+      const ssh = item.isUp && memory?.identity === stateIdentity(item.target)
+        ? memory.result
+        : null;
+      return {
+        addressUuid: item.target.addressUuid,
+        lastHandshakeAt: item.handshake,
+        active: item.active,
+        rxBytes: item.rxBytes,
+        txBytes: item.txBytes,
+        endpoint: item.endpoint,
+        sshState: ssh?.state ?? null,
+        sshError: ssh?.error ?? null,
+      };
+    });
+    try {
+      await api.mgmtVpnReconcileState({ hubUuid: hub.uuid, observedAt: now.toISOString(), peers });
+    } catch (e) {
+      this.options.log(`management VPN state report failed: ${(e as Error).message.slice(0, 200)}`);
     }
   }
   async #run(force: boolean) {

@@ -136,7 +136,9 @@ or `{ "state": "failed" }`. The certificate is public: nginx pins it for the edg
 The controller uses the already-established management WireGuard tunnel to reconcile a configured
 RouterOS 7 hub. `GET /mgmt-vpn/reconcile` returns `{ "hub": null }` or `{ "hub": { "uuid",
 "mode": "off | report | apply", "apiAddress", "apiTlsSha256", "excludedNets", "desired",
-"desiredDigest" } }`. The desired object contains the gateway, tenant owners and registered
+"desiredDigest", "stateTargets" } }`. `stateTargets` is outside `desired` and contains
+`{ "addressUuid", "address", "protocol", "publicKey", "peerName", "viaUuid", "sshPort" }` for each device (a `proxied` device takes the tunnel state of its `viaUuid` and is SSH-probed on its own address).
+The desired object contains the gateway, tenant owners and registered
 WireGuard peers plus SSTP peers (`name`, `address`, `ownerLabel` and `secretVersion`); only SSTP
 peers with `secretVersion > 0` are managed. Its digest is SHA-256 of canonical JSON with sorted
 object keys.
@@ -170,6 +172,32 @@ When a password is needed it calls `POST /mgmt-vpn/reconcile/peer-secret` with
 The gateway unwraps the token through OpenVault and sends the password only in the RouterOS
 request. Plans and reports contain `password: "<vault v<n>>"`; the password is never logged or
 returned by this API.
+
+Every two minutes, when the hub mode is not `off`, the controller reads the hub's
+`/interface/wireguard/peers` and `/ppp/active` resources and reports observations to
+`POST /mgmt-vpn/reconcile/state`:
+
+```json
+{
+  "hubUuid": "uuid",
+  "observedAt": "2026-12-13T00:00:00.000Z",
+  "peers": [{
+    "addressUuid": "uuid",
+    "lastHandshakeAt": "2026-12-13T00:00:00.000Z",
+    "active": null,
+    "rxBytes": 123,
+    "txBytes": 456,
+    "endpoint": "198.51.100.10:51820",
+    "sshState": "ok",
+    "sshError": null
+  }]
+}
+```
+
+For SSTP, `active` is boolean and `lastHandshakeAt` is the observation time while active. A
+WireGuard target uses the RouterOS handshake age and endpoint fields. The controller probes an
+up target's SSH port without credentials, accepts only a banner beginning with `SSH-`, limits
+probes to eight in parallel, and reports `timeout`, `refused`, or `no-banner` on failure.
 
 ## 3. `GET /assignments?cursor=<opaque>&wait=<seconds>&free=<slots>`
 
