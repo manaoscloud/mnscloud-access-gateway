@@ -130,6 +130,7 @@ async function main() {
     if (!running) return;
     running = false;
     mgmtVpn.stop();
+    reconciler.stop();
     log('stopping: closing sessions');
     await gateway.drain('gateway_shutdown');
     await server.shutdown();
@@ -176,6 +177,7 @@ async function main() {
     }
   };
   mgmtVpn.start();
+  reconciler.start();
   await heartbeat();
   setInterval(heartbeat, 30000);
 
