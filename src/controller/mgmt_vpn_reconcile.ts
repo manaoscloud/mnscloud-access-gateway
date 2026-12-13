@@ -222,7 +222,7 @@ function pppObjects(d: ReconcileDesired) {
         profile: 'mns-mgmt-sstp',
         'remote-address': p.address,
         comment: `${pppPrefix}${p.address} ${p.ownerLabel} v${p.secretVersion}`,
-        password: `<vault v${p.secretVersion}>`,
+        password: '<vault v' + String(p.secretVersion) + '>',
       },
       addressUUID: p.addressUUID,
       secretVersion: p.secretVersion,

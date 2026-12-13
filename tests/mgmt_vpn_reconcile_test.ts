@@ -29,6 +29,21 @@ const desired: ReconcileDesired = {
   }],
 };
 
+function sstpDesired(): ReconcileDesired {
+  return {
+    ...desired,
+    peers: [{
+      addressUUID: '11111111-1111-4111-8111-111111111111',
+      address: '10.98.1.2',
+      ownerLabel: 'platform',
+      protocol: 'sstp',
+      name: 'mns-10-98-1-2',
+      secretVersion: 7,
+      allowedAddresses: [],
+    }],
+  } satisfies ReconcileDesired;
+}
+
 Deno.test('mgmt reconcile renders the tenant objects in workspace order', () => {
   const rendered = renderDesired(desired);
   assertEquals(rendered.map((x) => `${x.path}:${x.fields.comment ?? x.fields['public-key']}`), [
@@ -346,58 +361,24 @@ Deno.test('mgmt reconcile ignores SSTP version zero and protects legacy PPP name
   ]);
 });
 
-Deno.test('mgmt reconcile blocks a same-name unprefixed SSTP secret', async () => {
-  const chr = new FakeChr();
-  chr.tables['/ppp/secret'] = [{
-    '.id': '*P1',
-    name: 'mns-10-98-1-2',
-    service: 'any',
-    comment: 'operator-owned',
-  }];
-  const sstp = {
-    ...desired,
-    peers: [{
-      addressUUID: '11111111-1111-4111-8111-111111111111',
-      address: '10.98.1.2',
-      ownerLabel: 'platform',
-      protocol: 'sstp',
+for (const service of ['any', 'sstp', 'pppoe', 'l2tp']) {
+  Deno.test(`mgmt reconcile blocks a same-name unprefixed PPP secret (service ${service})`, async () => {
+    const chr = new FakeChr();
+    chr.tables['/ppp/secret'] = [{
+      '.id': '*P1',
       name: 'mns-10-98-1-2',
-      secretVersion: 7,
-      allowedAddresses: [],
-    }],
-  } satisfies ReconcileDesired;
-  const result = await runHub(chr, 'apply', { desired: sstp });
-  assertEquals(result.reports[0].result, 'blocked');
-  assertEquals(result.reports[0].error, 'conflicting PPP secret name without MNSCloud prefix');
-  assert(!chr.writes.some((w) => w.includes('/ppp/secret')));
-  assertEquals((result.reports[0].unregistered as Row[])[0].name, 'mns-10-98-1-2');
-});
-
-Deno.test('mgmt reconcile blocks a same-name unprefixed PPP secret whatever its service', async () => {
-  const chr = new FakeChr();
-  chr.tables['/ppp/secret'] = [{
-    '.id': '*P1',
-    name: 'mns-10-98-1-2',
-    service: 'pppoe',
-    comment: 'operator-owned',
-  }];
-  const sstp = {
-    ...desired,
-    peers: [{
-      addressUUID: '11111111-1111-4111-8111-111111111111',
-      address: '10.98.1.2',
-      ownerLabel: 'platform',
-      protocol: 'sstp',
-      name: 'mns-10-98-1-2',
-      secretVersion: 7,
-      allowedAddresses: [],
-    }],
-  } satisfies ReconcileDesired;
-  const result = await runHub(chr, 'apply', { desired: sstp });
-  assertEquals(result.reports[0].result, 'blocked');
-  assertEquals(result.reports[0].error, 'conflicting PPP secret name without MNSCloud prefix');
-  assert(!chr.writes.some((w) => w.includes('/ppp/secret')));
-});
+      service,
+      comment: 'operator-owned',
+    }];
+    const result = await runHub(chr, 'apply', { desired: sstpDesired() });
+    assertEquals(result.reports[0].result, 'blocked');
+    assertEquals(result.reports[0].error, 'conflicting PPP secret name without MNSCloud prefix');
+    assert(!chr.writes.some((w) => w.includes('/ppp/secret')));
+    if (service === 'any' || service === 'sstp') {
+      assertEquals((result.reports[0].unregistered as Row[])[0].name, 'mns-10-98-1-2');
+    }
+  });
+}
 
 Deno.test('mgmt reconcile keeps distinct SSTP passwords paired with their address UUIDs', async () => {
   const chr = new FakeChr();
@@ -461,18 +442,7 @@ Deno.test('mgmt reconcile does not unwrap a same-version SSTP secret for profile
     password: 'old-secret',
     comment: 'MNSCloud: VPN de gestao - 10.98.1.2 platform v7',
   }];
-  const sstp = {
-    ...desired,
-    peers: [{
-      addressUUID: '11111111-1111-4111-8111-111111111111',
-      address: '10.98.1.2',
-      ownerLabel: 'platform',
-      protocol: 'sstp',
-      name: 'mns-10-98-1-2',
-      secretVersion: 7,
-      allowedAddresses: [],
-    }],
-  } satisfies ReconcileDesired;
+  const sstp = sstpDesired();
   const result = await runHub(chr, 'apply', { desired: sstp });
   assertEquals(result.peerSecretAddresses, []);
   const patch = chr.requests.find((r) => r.method === 'PATCH' && r.path === '/ppp/secret/*P1');
@@ -533,18 +503,7 @@ Deno.test('mgmt reconcile rolls back PPP set with the old comment and password',
     password: 'old-secret',
     comment: 'MNSCloud: VPN de gestao - 10.98.1.2 platform v6',
   }];
-  const sstp = {
-    ...desired,
-    peers: [{
-      addressUUID: '11111111-1111-4111-8111-111111111111',
-      address: '10.98.1.2',
-      ownerLabel: 'platform',
-      protocol: 'sstp',
-      name: 'mns-10-98-1-2',
-      secretVersion: 7,
-      allowedAddresses: [],
-    }],
-  } satisfies ReconcileDesired;
+  const sstp = sstpDesired();
   chr.failOn = (method, path) => method === 'PUT' && path === '/ip/firewall/nat';
   const result = await runHub(chr, 'apply', { desired: sstp });
   assertEquals(result.reports[0].result, 'failed');
@@ -573,18 +532,7 @@ Deno.test('mgmt reconcile blocks tagged PPP removal when rollback password is un
 Deno.test('mgmt reconcile blocks managed SSTP peers when the profile is missing', async () => {
   const chr = new FakeChr();
   chr.tables['/ppp/profile'] = [];
-  const sstp = {
-    ...desired,
-    peers: [{
-      addressUUID: '11111111-1111-4111-8111-111111111111',
-      address: '10.98.1.2',
-      ownerLabel: 'platform',
-      protocol: 'sstp',
-      name: 'mns-10-98-1-2',
-      secretVersion: 7,
-      allowedAddresses: [],
-    }],
-  } satisfies ReconcileDesired;
+  const sstp = sstpDesired();
   const result = await runHub(chr, 'apply', { desired: sstp });
   assertEquals(result.reports[0].result, 'blocked');
   assertEquals(result.reports[0].error, 'mns-mgmt-sstp profile missing');
