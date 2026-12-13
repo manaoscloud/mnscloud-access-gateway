@@ -89,6 +89,15 @@ Deno.test('management VPN reports WireGuard and active SSTP state', async () => 
     publicKey: null,
     peerName: 'mns-device',
   };
+  const proxied = {
+    ...target,
+    addressUuid: '55555555-5555-4555-8555-555555555555',
+    protocol: 'proxied' as const,
+    publicKey: null,
+    viaUuid: target.addressUuid,
+    sshPort: 1,
+  };
+  const orphan = { ...proxied, addressUuid: '66666666-6666-4666-8666-666666666666', viaUuid: null };
   const hub = {
     uuid: '33333333-3333-4333-8333-333333333333',
     mode: 'report',
@@ -96,7 +105,7 @@ Deno.test('management VPN reports WireGuard and active SSTP state', async () => 
     apiTlsSha256: 'a'.repeat(64),
     desired: { gatewayNet: '10.0.0.0/24' },
     desiredDigest: 'b'.repeat(64),
-    stateTargets: [target, sstp],
+    stateTargets: [target, sstp, proxied, orphan],
   } satisfies ReconcileHub & { stateTargets: ReconcileStateTarget[] };
   const rest: RestClient = {
     ...noWrites,
@@ -138,6 +147,9 @@ Deno.test('management VPN reports WireGuard and active SSTP state', async () => 
   assertEquals(peers[0].lastHandshakeAt, '2026-12-12T23:58:37.000Z');
   assertEquals(peers[0].endpoint, '198.51.100.10:51820');
   assertEquals(peers[1].active, true);
+  assertEquals(peers[2].sshState, 'failed');
+  assertEquals(peers[2].lastHandshakeAt, null);
+  assertEquals(peers[3].sshState, null);
   assert(peers.every((peer) => peer.addressUuid));
 });
 

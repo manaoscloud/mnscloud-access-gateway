@@ -732,6 +732,7 @@ export interface ReconcileStateTarget {
   protocol: 'wireguard' | 'sstp' | 'proxied';
   publicKey?: string | null;
   peerName?: string | null;
+  viaUuid?: string | null;
   sshPort: number;
 }
 
@@ -760,7 +761,7 @@ function nonNegativeInteger(value: unknown): number | null {
 }
 
 function stateIdentity(target: ReconcileStateTarget): string {
-  return `${target.protocol}:${target.publicKey ?? target.peerName ?? ''}`;
+  return `${target.protocol}:${target.publicKey ?? target.peerName ?? target.viaUuid ?? ''}`;
 }
 export class MgmtVpnReconciler {
   #lastDigest = '';
@@ -866,7 +867,13 @@ export class MgmtVpnReconciler {
         endpoint,
       };
     });
-    const probes = observations.filter((item) => item.isUp && item.target.protocol !== 'proxied')
+    const upById = new Map(observations.map((item) => [item.target.addressUuid, item.isUp]));
+    for (const item of observations) {
+      if (item.target.protocol === 'proxied') {
+        item.isUp = !!item.target.viaUuid && upById.get(item.target.viaUuid) === true;
+      }
+    }
+    const probes = observations.filter((item) => item.isUp)
       .filter((item) => {
         const identity = stateIdentity(item.target);
         const prior = this.#stateMemory.get(item.target.addressUuid);
