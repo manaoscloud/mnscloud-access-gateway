@@ -162,7 +162,9 @@ the former `VPN de gerencia` label) are reported and left untouched. A same-name
 blocks reconciliation regardless of its RouterOS service (`pppoe`, `l2tp`, `ovpn`, `pptp`, `sstp`,
 `any`, or another value). If a tagged secret has no readable password, apply refuses its removal so a
 later rollback cannot recreate it without a password. A tagged secret that an operator has manually
-disabled remains disabled when its version is already current.
+disabled stays disabled: a version change still rotates its password and comment without enabling
+it, and a disabled tagged secret that is no longer desired is not removed (re-enable or delete it on
+the hub).
 When a password is needed it calls `POST /mgmt-vpn/reconcile/peer-secret` with
 `{ "addressUuid": "uuid" }`; the response is a single-use `{ "wrapToken", "ttlSeconds": 30 }`.
 The gateway unwraps the token through OpenVault and sends the password only in the RouterOS
