@@ -745,7 +745,7 @@ function durationMs(value: unknown): number | null {
   const parts = /^(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$/.exec(
     value,
   );
-  if (!parts || !parts.slice(1).some(Boolean)) return null;
+  if (!parts?.slice(1).some(Boolean)) return null;
   return (Number(parts[1] ?? 0) * 604800000) + (Number(parts[2] ?? 0) * 86400000) +
     (Number(parts[3] ?? 0) * 3600000) + (Number(parts[4] ?? 0) * 60000) +
     (Number(parts[5] ?? 0) * 1000) + Number(parts[6] ?? 0);
@@ -766,12 +766,57 @@ function nonNegativeInteger(value: unknown): number | null {
 function stateIdentity(target: ReconcileStateTarget): string {
   return `${target.protocol}:${target.publicKey ?? target.peerName ?? target.viaUuid ?? ''}`;
 }
+function text(value: unknown): string {
+  return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+}
+
+function peerEndpoint(
+  peer: Record<string, unknown> | undefined,
+  session: Record<string, unknown> | undefined,
+): string | null {
+  const address = text(peer?.['current-endpoint-address']);
+  if (address) {
+    const port = text(peer?.['current-endpoint-port']);
+    return port ? `${address}:${port}` : address;
+  }
+  return text(session?.['caller-id']) || null;
+}
+
+function observeTarget(
+  target: ReconcileStateTarget,
+  wireguard: Array<Record<string, unknown>>,
+  active: Array<Record<string, unknown>>,
+  now: Date,
+) {
+  const peer = target.protocol === 'wireguard'
+    ? wireguard.find((row) => row['public-key'] === target.publicKey)
+    : undefined;
+  const session = target.protocol === 'sstp'
+    ? active.find((row) => row.service === 'sstp' && row.name === target.peerName)
+    : undefined;
+  const handshake = peer ? handshakeAt(peer['last-handshake'], now) : null;
+  let isUp = false;
+  if (target.protocol === 'wireguard' && handshake !== null) {
+    isUp = now.getTime() - Date.parse(handshake) <= HANDSHAKE_MAX_AGE_MS;
+  } else if (target.protocol === 'sstp') {
+    isUp = !!session;
+  }
+  return {
+    target,
+    handshake,
+    active: target.protocol === 'sstp' ? !!session : null,
+    isUp,
+    rxBytes: peer ? nonNegativeInteger(peer.rx) : null,
+    txBytes: peer ? nonNegativeInteger(peer.tx) : null,
+    endpoint: peerEndpoint(peer, session),
+  };
+}
 export class MgmtVpnReconciler {
   #lastDigest = '';
   #lastRun = 0;
   #running = false;
   #stateTimer: ReturnType<typeof setInterval> | null = null;
-  #stateMemory = new Map<string, StateMemory>();
+  readonly #stateMemory = new Map<string, StateMemory>();
   constructor(private readonly options: ReconcileOptions) {}
   start(intervalMs = STATE_INTERVAL_MS) {
     void this.stateSync();
@@ -845,38 +890,10 @@ export class MgmtVpnReconciler {
     }
     const targets = hub.stateTargets;
     const known = new Set(targets.map((target) => target.addressUuid));
-    for (const id of [...this.#stateMemory.keys()]) {
+    for (const id of this.#stateMemory.keys()) {
       if (!known.has(id)) this.#stateMemory.delete(id);
     }
-    const observations = targets.map((target) => {
-      const peer = target.protocol === 'wireguard'
-        ? wireguard.find((row) => row['public-key'] === target.publicKey)
-        : undefined;
-      const session = target.protocol === 'sstp'
-        ? active.find((row) => row.service === 'sstp' && row.name === target.peerName)
-        : undefined;
-      const handshake = peer ? handshakeAt(peer['last-handshake'], now) : null;
-      const isUp = target.protocol === 'wireguard'
-        ? handshake !== null && now.getTime() - Date.parse(handshake) <= HANDSHAKE_MAX_AGE_MS
-        : target.protocol === 'sstp' && !!session;
-      const endpoint = peer && peer['current-endpoint-address']
-        ? `${peer['current-endpoint-address']}:${peer['current-endpoint-port'] ?? ''}`.replace(
-          /:$/,
-          '',
-        )
-        : session
-        ? String(session['caller-id'] ?? '') || null
-        : null;
-      return {
-        target,
-        handshake,
-        active: target.protocol === 'sstp' ? !!session : null,
-        isUp,
-        rxBytes: peer ? nonNegativeInteger(peer.rx) : null,
-        txBytes: peer ? nonNegativeInteger(peer.tx) : null,
-        endpoint,
-      };
-    });
+    const observations = targets.map((target) => observeTarget(target, wireguard, active, now));
     const upById = new Map(observations.map((item) => [item.target.addressUuid, item.isUp]));
     for (const item of observations) {
       if (item.target.protocol === 'proxied') {
@@ -902,7 +919,7 @@ export class MgmtVpnReconciler {
     });
     const peers = observations.map((item) => {
       const memory = this.#stateMemory.get(item.target.addressUuid);
-      const ssh = memory && memory.identity === stateIdentity(item.target) && item.isUp
+      const ssh = item.isUp && memory?.identity === stateIdentity(item.target)
         ? memory.result
         : null;
       return {

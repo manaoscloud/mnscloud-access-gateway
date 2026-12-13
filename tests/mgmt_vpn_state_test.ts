@@ -8,6 +8,9 @@ import {
 } from '../src/controller/mgmt_vpn_reconcile.ts';
 import { probeSshBanner, probeSshBanners } from '../src/controller/mgmt_vpn_probe.ts';
 
+// Documentation range (RFC 5737), never routed.
+const GATEWAY_NET = '192.0.2.0/24';
+
 const noWrites: RestClient = {
   list: () => Promise.resolve([]),
   add: () => Promise.resolve(null),
@@ -105,28 +108,22 @@ Deno.test('management VPN reports WireGuard and active SSTP state', async () => 
     mode: 'report',
     apiAddress: '127.0.0.1',
     apiTlsSha256: 'a'.repeat(64),
-    desired: { gatewayNet: '10.0.0.0/24' },
+    desired: { gatewayNet: GATEWAY_NET },
     desiredDigest: 'b'.repeat(64),
     stateTargets: [target, sstp, proxied, orphan],
   } satisfies ReconcileHub & { stateTargets: ReconcileStateTarget[] };
-  const rest: RestClient = {
-    ...noWrites,
-    list: (path) =>
-      Promise.resolve(
-        path === '/interface/wireguard/peers'
-          ? [{
-            'public-key': target.publicKey,
-            'last-handshake': '1m23s',
-            rx: '12',
-            tx: '34',
-            'current-endpoint-address': '198.51.100.10',
-            'current-endpoint-port': '51820',
-          }]
-          : path === '/ppp/active'
-          ? [{ name: 'mns-device', service: 'sstp', 'caller-id': '198.51.100.11' }]
-          : [],
-      ),
+  const rows: Record<string, Array<Record<string, unknown>>> = {
+    '/interface/wireguard/peers': [{
+      'public-key': target.publicKey,
+      'last-handshake': '1m23s',
+      rx: '12',
+      tx: '34',
+      'current-endpoint-address': '198.51.100.10',
+      'current-endpoint-port': '51820',
+    }],
+    '/ppp/active': [{ name: 'mns-device', service: 'sstp', 'caller-id': '198.51.100.11' }],
   };
+  const rest: RestClient = { ...noWrites, list: (path) => Promise.resolve(rows[path] ?? []) };
   const reconciler = new MgmtVpnReconciler({
     api: new (class {
       readonly sink = reports;
@@ -172,7 +169,7 @@ Deno.test('management VPN state skips RouterOS reads when the hub is off', async
     mode: 'off' as const,
     apiAddress: '127.0.0.1',
     apiTlsSha256: 'a'.repeat(64),
-    desired: { gatewayNet: '10.0.0.0/24' },
+    desired: { gatewayNet: GATEWAY_NET },
     desiredDigest: 'b'.repeat(64),
     stateTargets: [],
   };
@@ -197,4 +194,24 @@ Deno.test('management VPN state skips RouterOS reads when the hub is off', async
   await reconciler.stateSync();
   assertEquals(credentials, 0);
   assertEquals(reports, 0);
+});
+
+Deno.test('management VPN probe reports a silent server as timeout and a closed port as refused', async () => {
+  const listener = Deno.listen({ hostname: '127.0.0.1', port: 0 });
+  const port = (listener.addr as Deno.NetAddr).port;
+  const held: Deno.Conn[] = [];
+  const server = (async () => {
+    for await (const connection of listener) held.push(connection);
+  })();
+  try {
+    assertEquals(await probeSshBanner({ address: '127.0.0.1', port }, 100), {
+      state: 'failed',
+      error: 'timeout',
+    });
+  } finally {
+    held.forEach((connection) => connection.close());
+    listener.close();
+    await server.catch(() => {});
+  }
+  assertEquals((await probeSshBanner({ address: '127.0.0.1', port }, 1000)).error, 'refused');
 });
