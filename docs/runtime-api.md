@@ -153,6 +153,14 @@ the hub and applies the ordered plan. The result is sent to `POST /mgmt-vpn/reco
 `hubUuid`, mode, desired and plan digests, result, a secret-free plan, unregistered peers and an
 error capped at 500 characters. Unmanaged RouterOS objects are never modified.
 
+For SSTP peers, the desired peer includes `name` and `secretVersion`. The gateway reconciles the
+corresponding `/ppp/secret` with service `sstp`, profile `mns-mgmt-sstp`, and the peer address.
+When a password is needed it calls `POST /mgmt-vpn/reconcile/peer-secret` with
+`{ "addressUuid": "uuid" }`; the response is a single-use `{ "wrapToken", "ttlSeconds": 30 }`.
+The gateway unwraps the token through OpenVault and sends the password only in the RouterOS
+request. Plans and reports contain `password: "<vault v<n>>"`; the password is never logged or
+returned by this API.
+
 ## 3. `GET /assignments?cursor=<opaque>&wait=<seconds>&free=<slots>`
 
 Long poll (the API holds the request up to `wait` seconds, max 25, and answers at once when there is

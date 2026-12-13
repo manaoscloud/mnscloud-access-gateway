@@ -89,6 +89,7 @@ class FakeChr {
   dropAdds?: (path: string, body: Row) => boolean;
   constructor() {
     this.tables['/interface/wireguard/peers'] = [];
+    this.tables['/ppp/secret'] = [];
     this.tables['/ip/firewall/address-list'] = [
       { '.id': '*A1', list: 'mgmt-support', address: '10.98.0.0/24', comment: 'base' },
     ];
@@ -209,6 +210,7 @@ async function runHub(
     api: {
       mgmtVpnReconcile: () => Promise.resolve({ hub }),
       mgmtVpnReconcileCredential: credential,
+      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer-wrap' }),
       mgmtVpnReconcileReport: (body) => {
         reports.push(body);
         return Promise.resolve();
@@ -240,6 +242,7 @@ Deno.test('mgmt reconcile takes the login from the wrap when the secret holds on
       mgmtVpnReconcile: () => Promise.resolve({ hub }),
       mgmtVpnReconcileCredential: () =>
         Promise.resolve({ wrapToken: 'wrap', username: 'mns-platform' }),
+      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer-wrap' }),
       mgmtVpnReconcileReport: (body) => {
         reports.push(body);
         return Promise.resolve();
@@ -255,6 +258,59 @@ Deno.test('mgmt reconcile takes the login from the wrap when the secret holds on
   }).sync(true);
   assertEquals(login, 'mns-platform');
   assert(reports[0].result !== 'unreachable', JSON.stringify(reports[0]));
+});
+
+Deno.test('mgmt reconcile manages SSTP PPP secrets without exposing the password', async () => {
+  const chr = new FakeChr();
+  const sstp: ReconcileDesired = {
+    ...desired,
+    peers: [{
+      addressUUID: '11111111-1111-4111-8111-111111111111',
+      address: '10.98.1.2',
+      ownerLabel: 'platform',
+      protocol: 'sstp',
+      name: 'mns-10-98-1-2',
+      secretVersion: 7,
+      allowedAddresses: ['10.98.1.2/32'],
+    }],
+  };
+  const { reports } = await runHub(chr, 'apply', { desired: sstp });
+  const secret = chr.tables['/ppp/secret'][0];
+  assertEquals(secret.name, 'mns-10-98-1-2');
+  assertEquals(secret.password, MEMORY_SECRET);
+  const serialized = JSON.stringify(reports);
+  assertNotIncludes(serialized, MEMORY_SECRET);
+  assert(serialized.includes('<vault v7>'));
+  assertEquals(secret.comment, 'MNSCloud: VPN de gestao - 10.98.1.2 platform v7');
+});
+
+Deno.test('mgmt reconcile refreshes an SSTP secret only when its vault version changes', async () => {
+  const chr = new FakeChr();
+  chr.tables['/ppp/secret'] = [{
+    '.id': '*P1',
+    name: 'mns-10-98-1-2',
+    service: 'sstp',
+    profile: 'mns-mgmt-sstp',
+    'remote-address': '10.98.1.2',
+    password: 'old-secret',
+    comment: 'MNSCloud: VPN de gestao - 10.98.1.2 platform v6',
+    disabled: 'false',
+  }];
+  const sstp: ReconcileDesired = {
+    ...desired,
+    peers: [{
+      addressUUID: '11111111-1111-4111-8111-111111111111',
+      address: '10.98.1.2',
+      ownerLabel: 'platform',
+      protocol: 'sstp',
+      name: 'mns-10-98-1-2',
+      secretVersion: 7,
+      allowedAddresses: ['10.98.1.2/32'],
+    }],
+  };
+  await runHub(chr, 'apply', { desired: sstp });
+  assertEquals(chr.tables['/ppp/secret'][0].password, MEMORY_SECRET);
+  assertNotIncludes(JSON.stringify(chr.writes), MEMORY_SECRET);
 });
 
 Deno.test('mgmt reconcile reports blocked when the credential is not configured (409)', async () => {

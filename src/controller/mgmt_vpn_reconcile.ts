@@ -28,10 +28,13 @@ export interface ReconcileOperation {
   placeBefore?: string;
 }
 export interface ReconcilePeer {
+  addressUUID?: string;
   address: string;
   ownerLabel: string;
   protocol: string;
   publicKey?: string | null;
+  name?: string | null;
+  secretVersion?: number;
   allowedAddresses: string[];
 }
 export interface ReconcileDesired {
@@ -53,6 +56,7 @@ export interface ReconcileHub {
 export interface ReconcileApi {
   mgmtVpnReconcile(): Promise<unknown>;
   mgmtVpnReconcileCredential(): Promise<{ wrapToken: string; username?: string | null }>;
+  mgmtVpnReconcilePeerSecret(addressUuid: string): Promise<{ wrapToken: string }>;
   mgmtVpnReconcileReport(body: Record<string, unknown>): Promise<void>;
 }
 export interface ReconcileCredential {
@@ -205,11 +209,30 @@ function peerObjects(d: ReconcileDesired) {
     },
   }));
 }
+const pppPrefix = PEER;
+function pppObjects(d: ReconcileDesired) {
+  return (d.peers ?? []).filter((p) =>
+    p.protocol === 'sstp' && p.name && p.secretVersion !== undefined
+  )
+    .map((p) => ({
+      path: '/ppp/secret',
+      fields: {
+        name: p.name!,
+        service: 'sstp',
+        profile: 'mns-mgmt-sstp',
+        'remote-address': p.address,
+        comment: `${pppPrefix}${p.address} ${p.ownerLabel} v${p.secretVersion}`,
+        password: `<vault v${p.secretVersion}>`,
+      },
+      addressUUID: p.addressUUID,
+      secretVersion: p.secretVersion,
+    }));
+}
 export function renderDesired(
   d: ReconcileDesired,
   snapshot: Record<string, Array<Record<string, unknown>>> = {},
 ): Array<{ path: string; fields: Record<string, unknown> }> {
-  return [...peerObjects(d), ...tenantObjects(d, snapshot)];
+  return [...peerObjects(d), ...pppObjects(d), ...tenantObjects(d, snapshot)];
 }
 function identity(
   item: { path: string; fields: Record<string, unknown> },
@@ -218,6 +241,7 @@ function identity(
   if (item.path === '/interface/wireguard/peers') {
     return row['public-key'] === item.fields['public-key'] && row.interface === 'wg-mgmt';
   }
+  if (item.path === '/ppp/secret') return row.name === item.fields.name;
   if (item.path === '/ip/firewall/address-list') {
     return row.comment === item.fields.comment && row.list === item.fields.list &&
       row.address === item.fields.address;
@@ -259,6 +283,16 @@ function writableRow(path: string, row: Record<string, unknown>) {
       'comment',
       'disabled',
     ]
+    : path === '/ppp/secret'
+    ? [
+      'name',
+      'service',
+      'profile',
+      'remote-address',
+      'password',
+      'comment',
+      'disabled',
+    ]
     : [
       'chain',
       'action',
@@ -277,7 +311,7 @@ function unregisteredPeers(
   desired: ReconcileDesired,
 ): unknown[] {
   const keys = new Set((desired.peers ?? []).map((p) => p.publicKey).filter(Boolean));
-  return (snapshot['/interface/wireguard/peers'] ?? []).filter((row) =>
+  const peers = (snapshot['/interface/wireguard/peers'] ?? []).filter((row) =>
     row.interface === 'wg-mgmt' &&
     (isTrue(row.disabled) ||
       (!String(row.comment ?? '').startsWith(PEER) && !keys.has(String(row['public-key'] ?? ''))))
@@ -287,6 +321,15 @@ function unregisteredPeers(
     comment: String(row.comment ?? ''),
     disabled: isTrue(row.disabled),
   }));
+  const secrets = (snapshot['/ppp/secret'] ?? []).filter((row) =>
+    isTrue(row.disabled) || !String(row.comment ?? '').startsWith(pppPrefix)
+  ).map((row) => ({
+    id: idOf(row),
+    name: String(row.name ?? ''),
+    comment: String(row.comment ?? ''),
+    disabled: isTrue(row.disabled),
+  }));
+  return [...peers, ...secrets];
 }
 
 const isTenantRow = (r: Record<string, unknown>) => String(r.comment ?? '').startsWith(TENANT);
@@ -395,6 +438,14 @@ export function planReconcile(
           ...new Set(`${fields['allowed-address']}`.split(',').concat(preserved)),
         ].join(',');
       }
+      if (item.path === '/ppp/secret') {
+        // The password is deliberately a report-only placeholder. A same-version secret is
+        // already present and must not be rewritten with the placeholder.
+        delete fields.password;
+        const currentVersion = String(found.comment ?? '').match(/ v(\d+)$/)?.[1];
+        const wantedVersion = String(item.fields.comment).match(/ v(\d+)$/)?.[1];
+        if (currentVersion !== wantedVersion) fields.password = item.fields.password;
+      }
       if (Object.entries(fields).some(([k, v]) => !same(found[k], v, k))) {
         operations.push({
           path: item.path,
@@ -409,7 +460,8 @@ export function planReconcile(
     for (const row of rows) {
       if (path === '/interface/wireguard/peers' && row.interface !== 'wg-mgmt') continue;
       if (
-        !path.startsWith('/interface/wireguard/peers') && !path.startsWith('/ip/firewall/')
+        !path.startsWith('/interface/wireguard/peers') && path !== '/ppp/secret' &&
+        !path.startsWith('/ip/firewall/')
       ) continue;
       const comment = String(row.comment ?? '');
       if (!comment.startsWith(TENANT) && !comment.startsWith(PEER)) continue;
@@ -706,6 +758,7 @@ export class MgmtVpnReconciler {
       for (
         const path of [
           '/interface/wireguard/peers',
+          '/ppp/secret',
           '/ip/firewall/address-list',
           '/ip/firewall/filter',
           '/ip/firewall/nat',
@@ -749,6 +802,20 @@ export class MgmtVpnReconciler {
     }
     const undo: Array<() => Promise<void>> = [];
     try {
+      const passwords = new Map<string, string>();
+      for (const op of plan) {
+        if (op.path !== '/ppp/secret' || !op.fields?.password) continue;
+        const peer = (hub.desired.peers ?? []).find((p) =>
+          p.protocol === 'sstp' && p.name === op.fields?.name
+        );
+        if (!peer?.addressUUID || peer.secretVersion === undefined) {
+          throw new Error('SSTP peer secret is not configured');
+        }
+        const issuedSecret = await this.options.api.mgmtVpnReconcilePeerSecret(peer.addressUUID);
+        const secret = await this.options.unwrap(issuedSecret.wrapToken);
+        if (!secret.password) throw new Error('SSTP peer secret has no password');
+        passwords.set(String(op.fields.name), secret.password);
+      }
       const date = (this.options.now ?? (() => new Date()))().toISOString().slice(0, 10);
       const backup = `mns-mgmt-vpn-${date}`;
       const files = snapshot['/file'] ?? [];
@@ -759,14 +826,18 @@ export class MgmtVpnReconciler {
       for (const op of plan) {
         if (op.action === 'move') continue;
         if (op.action === 'add') {
-          const id = await rest.add(op.path, op.fields ?? {}, op.placeBefore);
+          const fields = { ...(op.fields ?? {}) };
+          if (op.path === '/ppp/secret') fields.password = passwords.get(String(fields.name));
+          const id = await rest.add(op.path, fields, op.placeBefore);
           if (id) undo.unshift(() => rest.remove(op.path, id));
         } else if (op.action === 'set') {
           const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
-          await rest.set(op.path, op.id!, op.fields ?? {});
+          const fields = { ...(op.fields ?? {}) };
+          if (op.path === '/ppp/secret') fields.password = passwords.get(String(fields.name));
+          await rest.set(op.path, op.id!, fields);
           if (old) {
             const restore: Record<string, unknown> = {};
-            for (const key of Object.keys(op.fields ?? {})) restore[key] = old[key] ?? '';
+            for (const key of Object.keys(fields)) restore[key] = old[key] ?? '';
             undo.unshift(() => rest.set(op.path, op.id!, restore));
           }
         } else if (op.action === 'remove') {
@@ -797,6 +868,7 @@ export class MgmtVpnReconciler {
       for (
         const path of [
           '/interface/wireguard/peers',
+          '/ppp/secret',
           '/ip/firewall/address-list',
           '/ip/firewall/filter',
           '/ip/firewall/nat',
