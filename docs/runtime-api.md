@@ -137,7 +137,7 @@ The controller uses the already-established management WireGuard tunnel to recon
 RouterOS 7 hub. `GET /mgmt-vpn/reconcile` returns `{ "hub": null }` or `{ "hub": { "uuid",
 "mode": "off | report | apply", "apiAddress", "apiTlsSha256", "excludedNets", "desired",
 "desiredDigest", "stateTargets" } }`. `stateTargets` is outside `desired` and contains
-`{ "addressUuid", "address", "protocol", "publicKey", "peerName", "sshPort" }` for each device.
+`{ "addressUuid", "address", "protocol", "publicKey", "peerName", "viaUuid", "sshPort" }` for each device (a `proxied` device takes the tunnel state of its `viaUuid` and is SSH-probed on its own address).
 The desired object contains the gateway, tenant owners and registered
 WireGuard peers plus SSTP peers (`name`, `address`, `ownerLabel` and `secretVersion`); only SSTP
 peers with `secretVersion > 0` are managed. Its digest is SHA-256 of canonical JSON with sorted
