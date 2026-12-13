@@ -90,6 +90,14 @@ export class RuntimeApi implements SessionApi, ConnectorRuntimeApi {
     );
   }
 
+  mgmtVpnReconcilePeerSecret(addressUuid: string) {
+    return this.cp.call<{ wrapToken: string; ttlSeconds: number }>(
+      'POST',
+      '/mgmt-vpn/reconcile/peer-secret',
+      { addressUuid },
+    );
+  }
+
   async mgmtVpnReconcileReport(body: Record<string, unknown>) {
     await this.cp.call('POST', '/mgmt-vpn/reconcile/report', body);
   }

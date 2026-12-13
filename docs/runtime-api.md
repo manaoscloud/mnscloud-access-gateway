@@ -137,7 +137,9 @@ The controller uses the already-established management WireGuard tunnel to recon
 RouterOS 7 hub. `GET /mgmt-vpn/reconcile` returns `{ "hub": null }` or `{ "hub": { "uuid",
 "mode": "off | report | apply", "apiAddress", "apiTlsSha256", "excludedNets", "desired",
 "desiredDigest" } }`. The desired object contains the gateway, tenant owners and registered
-WireGuard peers; its digest is SHA-256 of canonical JSON with sorted object keys.
+WireGuard peers plus SSTP peers (`name`, `address`, `ownerLabel` and `secretVersion`); only SSTP
+peers with `secretVersion > 0` are managed. Its digest is SHA-256 of canonical JSON with sorted
+object keys.
 
 When the hub is configured, `POST /mgmt-vpn/reconcile/credential` receives `{ "deviceUuid",
 "credentialUuid" }` and returns a single-use `{ "wrapToken", "ttlSeconds" }`. The gateway unwraps
@@ -152,6 +154,22 @@ Only objects tagged `MNSCloud: VPN de gerencia - tenant` or
 the hub and applies the ordered plan. The result is sent to `POST /mgmt-vpn/reconcile/report` with
 `hubUuid`, mode, desired and plan digests, result, a secret-free plan, unregistered peers and an
 error capped at 500 characters. Unmanaged RouterOS objects are never modified.
+
+For SSTP peers with a positive `secretVersion`, the gateway reconciles the corresponding
+`/ppp/secret` with service `sstp`, profile `mns-mgmt-sstp`, and the peer address. Only secrets whose
+comment starts with `MNSCloud: VPN de gestao -` are removable; old/unregistered secrets (including
+the former `VPN de gerencia` label) are reported and left untouched. A same-name unprefixed secret
+blocks reconciliation regardless of its RouterOS service (`pppoe`, `l2tp`, `ovpn`, `pptp`, `sstp`,
+`any`, or another value). If a tagged secret has no readable password, apply refuses its removal so a
+later rollback cannot recreate it without a password. A tagged secret that an operator has manually
+disabled stays disabled: a version change still rotates its password and comment without enabling
+it, and a disabled tagged secret that is no longer desired is not removed (re-enable or delete it on
+the hub).
+When a password is needed it calls `POST /mgmt-vpn/reconcile/peer-secret` with
+`{ "addressUuid": "uuid" }`; the response is a single-use `{ "wrapToken", "ttlSeconds": 30 }`.
+The gateway unwraps the token through OpenVault and sends the password only in the RouterOS
+request. Plans and reports contain `password: "<vault v<n>>"`; the password is never logged or
+returned by this API.
 
 ## 3. `GET /assignments?cursor=<opaque>&wait=<seconds>&free=<slots>`
 
