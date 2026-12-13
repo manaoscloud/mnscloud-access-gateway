@@ -23,6 +23,8 @@ Deno.test('management VPN parses RouterOS handshake ages', () => {
   assertEquals(handshakeAt('1m23s', now), '2026-12-12T23:58:37.000Z');
   assertEquals(handshakeAt('2h3m', now), '2026-12-12T21:57:00.000Z');
   assertEquals(handshakeAt('1d2h', now), '2026-12-11T22:00:00.000Z');
+  assertEquals(handshakeAt('1w2d3h', now), '2026-12-03T21:00:00.000Z');
+  assertEquals(handshakeAt('5s250ms', now), '2026-12-12T23:59:54.750Z');
   assertEquals(handshakeAt('', now), null);
 });
 
@@ -126,16 +128,25 @@ Deno.test('management VPN reports WireGuard and active SSTP state', async () => 
       ),
   };
   const reconciler = new MgmtVpnReconciler({
-    api: {
-      mgmtVpnReconcile: () => Promise.resolve({ hub }),
-      mgmtVpnReconcileCredential: () => Promise.resolve({ wrapToken: 'wrap' }),
-      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer' }),
-      mgmtVpnReconcileReport: () => Promise.resolve(),
-      mgmtVpnReconcileState: (body) => {
-        reports.push(body);
+    api: new (class {
+      readonly sink = reports;
+      mgmtVpnReconcile() {
+        return Promise.resolve({ hub });
+      }
+      mgmtVpnReconcileCredential() {
+        return Promise.resolve({ wrapToken: 'wrap' });
+      }
+      mgmtVpnReconcilePeerSecret() {
+        return Promise.resolve({ wrapToken: 'peer' });
+      }
+      mgmtVpnReconcileReport() {
         return Promise.resolve();
-      },
-    },
+      }
+      mgmtVpnReconcileState(body: Record<string, unknown>) {
+        this.sink.push(body);
+        return Promise.resolve();
+      }
+    })(),
     unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'not-stored' }),
     rest: () => Promise.resolve(rest),
     log: () => {},

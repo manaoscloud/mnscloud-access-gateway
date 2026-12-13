@@ -742,10 +742,13 @@ const SSH_RECHECK_MS = 600000;
 
 function durationMs(value: unknown): number | null {
   if (typeof value !== 'string' || !value) return null;
-  const parts = /^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(value);
+  const parts = /^(?:(\d+)w)?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m(?!s))?(?:(\d+)s)?(?:(\d+)ms)?$/.exec(
+    value,
+  );
   if (!parts || !parts.slice(1).some(Boolean)) return null;
-  return (Number(parts[1] ?? 0) * 86400000) + (Number(parts[2] ?? 0) * 3600000) +
-    (Number(parts[3] ?? 0) * 60000) + (Number(parts[4] ?? 0) * 1000);
+  return (Number(parts[1] ?? 0) * 604800000) + (Number(parts[2] ?? 0) * 86400000) +
+    (Number(parts[3] ?? 0) * 3600000) + (Number(parts[4] ?? 0) * 60000) +
+    (Number(parts[5] ?? 0) * 1000) + Number(parts[6] ?? 0);
 }
 
 export function handshakeAt(value: unknown, now: Date): string | null {
@@ -799,8 +802,8 @@ export class MgmtVpnReconciler {
   }
 
   async #runState() {
-    const reportState = this.options.api.mgmtVpnReconcileState;
-    if (!reportState) return;
+    const api = this.options.api;
+    if (!api.mgmtVpnReconcileState) return;
     let raw: unknown;
     try {
       raw = await this.options.api.mgmtVpnReconcile();
@@ -829,15 +832,22 @@ export class MgmtVpnReconciler {
     let wireguard: Array<Record<string, unknown>>;
     let active: Array<Record<string, unknown>>;
     try {
-      [wireguard, active] = await Promise.all([
-        rest.list('/interface/wireguard/peers'),
-        rest.list('/ppp/active'),
-      ]);
+      wireguard = await rest.list('/interface/wireguard/peers');
+      active = await rest.list('/ppp/active').catch((e) => {
+        this.options.log(
+          `management VPN PPP state read failed: ${(e as Error).message.slice(0, 200)}`,
+        );
+        return [];
+      });
     } catch (e) {
       this.options.log(`management VPN state read failed: ${(e as Error).message.slice(0, 200)}`);
       return;
     }
     const targets = hub.stateTargets;
+    const known = new Set(targets.map((target) => target.addressUuid));
+    for (const id of [...this.#stateMemory.keys()]) {
+      if (!known.has(id)) this.#stateMemory.delete(id);
+    }
     const observations = targets.map((target) => {
       const peer = target.protocol === 'wireguard'
         ? wireguard.find((row) => row['public-key'] === target.publicKey)
@@ -907,7 +917,7 @@ export class MgmtVpnReconciler {
       };
     });
     try {
-      await reportState({ hubUuid: hub.uuid, observedAt: now.toISOString(), peers });
+      await api.mgmtVpnReconcileState({ hubUuid: hub.uuid, observedAt: now.toISOString(), peers });
     } catch (e) {
       this.options.log(`management VPN state report failed: ${(e as Error).message.slice(0, 200)}`);
     }
