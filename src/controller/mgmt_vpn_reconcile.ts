@@ -241,7 +241,11 @@ function identity(
   if (item.path === '/interface/wireguard/peers') {
     return row['public-key'] === item.fields['public-key'] && row.interface === 'wg-mgmt';
   }
-  if (item.path === '/ppp/secret') return row.name === item.fields.name;
+  if (item.path === '/ppp/secret') {
+    // A PPP name alone is not ownership. Only an explicitly managed secret may
+    // be adopted; unprefixed same-name rows are handled by pppNameConflict().
+    return row.name === item.fields.name && String(row.comment ?? '').startsWith(pppPrefix);
+  }
   if (item.path === '/ip/firewall/address-list') {
     return row.comment === item.fields.comment && row.list === item.fields.list &&
       row.address === item.fields.address;
@@ -400,9 +404,9 @@ export function reconcileBlocker(
   }
   if (!natAddress(snapshot)) return 'mgmt-support address list missing; NAT address unknown';
   if ((d.deviceTcpPorts ?? basePorts(snapshot)).length === 0) return 'device tcp ports unknown';
-  const managedSstp = (d.peers ?? []).some((p) =>
-    p.protocol === 'sstp' && (p.secretVersion ?? 0) > 0
-  );
+  // Keep this criterion in lockstep with pppObjects(): an incomplete desired
+  // peer must not make a missing profile block unrelated reconciliation.
+  const managedSstp = pppObjects(d).length > 0;
   if (managedSstp && !(snapshot['/ppp/profile'] ?? []).some((r) => r.name === 'mns-mgmt-sstp')) {
     return 'mns-mgmt-sstp profile missing';
   }
@@ -415,8 +419,7 @@ function pppNameConflict(
 ): boolean {
   const names = new Set(pppObjects(d).map((p) => String(p.fields.name)));
   return (snapshot['/ppp/secret'] ?? []).some((row) =>
-    names.has(String(row.name ?? '')) && !String(row.comment ?? '').startsWith(pppPrefix) &&
-    (String(row.service ?? '') === 'sstp' || String(row.service ?? '') === 'any')
+    names.has(String(row.name ?? '')) && !String(row.comment ?? '').startsWith(pppPrefix)
   );
 }
 
@@ -441,7 +444,6 @@ export function planReconcile(
 ): ReconcileOperation[] {
   const conflictingNames = new Set(
     (snapshot['/ppp/secret'] ?? []).filter((row) =>
-      (String(row.service ?? '') === 'sstp' || String(row.service ?? '') === 'any') &&
       !String(row.comment ?? '').startsWith(pppPrefix)
     ).map((row) => String(row.name ?? '')),
   );
@@ -482,6 +484,8 @@ export function planReconcile(
       if (item.path === '/ppp/secret') {
         // The password is deliberately a report-only placeholder. A same-version secret is
         // already present and must not be rewritten with the placeholder.
+        // A manually disabled managed secret is also left disabled; disabling it
+        // is an operator choice, not drift for the reconciler to undo.
         delete fields.password;
         const currentVersion = String(found.comment ?? '').match(/ v(\d+)$/)?.[1];
         const wantedVersion = String(item.fields.comment).match(/ v(\d+)$/)?.[1];
@@ -895,13 +899,17 @@ export class MgmtVpnReconciler {
         if (op.action === 'move') continue;
         if (op.action === 'add') {
           const fields = { ...(op.fields ?? {}) };
-          if (op.path === '/ppp/secret') fields.password = passwords.get(String(fields.name));
+          if (op.path === '/ppp/secret' && 'password' in fields) {
+            fields.password = passwords.get(String(fields.name));
+          }
           const id = await rest.add(op.path, fields, op.placeBefore);
           if (id) undo.unshift(() => rest.remove(op.path, id));
         } else if (op.action === 'set') {
           const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
           const fields = { ...(op.fields ?? {}) };
-          if (op.path === '/ppp/secret') fields.password = passwords.get(String(fields.name));
+          if (op.path === '/ppp/secret' && 'password' in fields) {
+            fields.password = passwords.get(String(fields.name));
+          }
           await rest.set(op.path, op.id!, fields);
           if (old) {
             const restore: Record<string, unknown> = {};

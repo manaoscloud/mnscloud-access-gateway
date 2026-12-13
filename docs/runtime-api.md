@@ -159,8 +159,10 @@ For SSTP peers with a positive `secretVersion`, the gateway reconciles the corre
 `/ppp/secret` with service `sstp`, profile `mns-mgmt-sstp`, and the peer address. Only secrets whose
 comment starts with `MNSCloud: VPN de gestao -` are removable; old/unregistered secrets (including
 the former `VPN de gerencia` label) are reported and left untouched. A same-name unprefixed secret
-blocks reconciliation. If a tagged secret has no readable password, apply refuses its removal so a
-later rollback cannot recreate it without a password.
+blocks reconciliation regardless of its RouterOS service (`pppoe`, `l2tp`, `ovpn`, `pptp`, `sstp`,
+`any`, or another value). If a tagged secret has no readable password, apply refuses its removal so a
+later rollback cannot recreate it without a password. A tagged secret that an operator has manually
+disabled remains disabled when its version is already current.
 When a password is needed it calls `POST /mgmt-vpn/reconcile/peer-secret` with
 `{ "addressUuid": "uuid" }`; the response is a single-use `{ "wrapToken", "ttlSeconds": 30 }`.
 The gateway unwraps the token through OpenVault and sends the password only in the RouterOS
