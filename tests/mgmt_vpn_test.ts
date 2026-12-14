@@ -606,7 +606,10 @@ Deno.test('mgmt vpn hubs: orphan links are removed, desired ones never', async (
   t.host.links.set('other0', { addresses: [], peers: [] });
   t.set(hubAnswer([`${NET}.200.2`]));
   await t.vpn.sync();
-  assertEquals([...t.host.links.keys()].sort(), ['mnsagw-mgmt', 'other0']);
+  assertEquals([...t.host.links.keys()].sort((a, b) => a.localeCompare(b)), [
+    'mnsagw-mgmt',
+    'other0',
+  ]);
   assert(!t.host.commands.includes('ip link delete dev mnsagw-mgmt'));
   t.host.links.set('mnsagw-mgmt7', { addresses: [], peers: [] });
   t.set({ hub: null });

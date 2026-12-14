@@ -993,7 +993,12 @@ export class MgmtVpnReconciler {
     await this.#runHub(force, ids?.[0]);
   }
 
-  async #runHub(force: boolean, hubUuid?: string) {
+  #now(): Date {
+    return (this.options.now ?? (() => new Date()))();
+  }
+
+  /** Reads the desired state of one hub; null when the API failed or there is no hub. */
+  async #fetchHub(hubUuid?: string): Promise<ReconcileHub | null> {
     let raw: unknown;
     try {
       raw = await this.options.api.mgmtVpnReconcile(hubUuid);
@@ -1001,19 +1006,21 @@ export class MgmtVpnReconciler {
       this.options.log(
         `management VPN reconcile API failed: ${(e as Error).message.slice(0, 200)}`,
       );
-      return;
+      return null;
     }
-    const hub = (raw as { hub?: ReconcileHub } | null)?.hub;
-    if (!hub) return;
-    const now = (this.options.now ?? (() => new Date()))().getTime();
+    return (raw as { hub?: ReconcileHub } | null)?.hub ?? null;
+  }
+
+  /** True when the same desired state already ran less than ten minutes ago (and is not forced). */
+  #cadenceFresh(hub: ReconcileHub, force: boolean, now: number): boolean {
+    if (force) return false;
     const last = this.#cadence.get(hub.uuid);
-    if (!force && last && hub.desiredDigest === last.digest && now - last.run < 600000) return;
-    const report = async (
-      result: ReconcileResult,
-      plan: ReconcileOperation[],
-      error: string | null = null,
-      unregistered: unknown[] = [],
-    ) => {
+    if (!last) return false;
+    return hub.desiredDigest === last.digest && now - last.run < 600000;
+  }
+
+  #reporter(hub: ReconcileHub): ReconcileReporter {
+    return async (result, plan, error = null, unregistered = []) => {
       try {
         await this.options.api.mgmtVpnReconcileReport({
           hubUuid: hub.uuid,
@@ -1031,15 +1038,10 @@ export class MgmtVpnReconciler {
         );
       }
     };
-    this.#cadence.set(hub.uuid, { digest: hub.desiredDigest, run: now });
-    if (hub.mode === 'off') return;
-    if (!HEX64.test(hub.apiTlsSha256)) {
-      await report('blocked', [], 'Reconcile TLS pin is invalid');
-      return;
-    }
-    let rest: RestClient;
-    const snapshot: Record<string, Array<Record<string, unknown>>> = {};
-    let unregistered: unknown[] = [];
+  }
+
+  /** Issues the credential, opens the REST client and reads the snapshot; null after reporting. */
+  async #connect(hub: ReconcileHub, report: ReconcileReporter): Promise<Connection | null> {
     let issued: { wrapToken: string; username?: string | null };
     try {
       issued = await this.options.api.mgmtVpnReconcileCredential(hub.uuid);
@@ -1052,7 +1054,7 @@ export class MgmtVpnReconciler {
       if ((e as { status?: unknown }).status === 409) {
         await report('blocked', [], 'Reconcile credential is not configured');
       }
-      return;
+      return null;
     }
     try {
       const unwrapped = await this.options.unwrap(issued.wrapToken);
@@ -1064,52 +1066,38 @@ export class MgmtVpnReconciler {
       if (!credential.username || !credential.password) {
         throw new Error('Reconcile credential has no username/password');
       }
-      rest = await this.options.rest(hub, credential);
-      for (
-        const path of [
-          '/interface/wireguard/peers',
-          '/ppp/secret',
-          '/ppp/profile',
-          '/ip/firewall/address-list',
-          '/ip/firewall/filter',
-          '/ip/firewall/nat',
-          '/file',
-        ]
-      ) snapshot[path] = await rest.list(path);
-      unregistered = unregisteredPeers(snapshot, hub.desired);
+      const rest = await this.options.rest(hub, credential);
+      const snapshot = await readSnapshot(rest);
+      return { rest, snapshot, unregistered: unregisteredPeers(snapshot, hub.desired) };
     } catch (e) {
       const message = (e as Error).message.slice(0, 500);
       await report(
         message === 'tls pin mismatch' || isCredentialRefused(e) ? 'blocked' : 'unreachable',
         [],
         message,
-        unregistered,
+        [],
       );
       this.options.log(`management VPN reconcile failed: ${message.slice(0, 200)}`);
+      return null;
+    }
+  }
+
+  async #runHub(force: boolean, hubUuid?: string) {
+    const hub = await this.#fetchHub(hubUuid);
+    if (!hub) return;
+    const now = this.#now().getTime();
+    if (this.#cadenceFresh(hub, force, now)) return;
+    const report = this.#reporter(hub);
+    this.#cadence.set(hub.uuid, { digest: hub.desiredDigest, run: now });
+    if (hub.mode === 'off') return;
+    if (!HEX64.test(hub.apiTlsSha256)) {
+      await report('blocked', [], 'Reconcile TLS pin is invalid');
       return;
     }
-    if ((hub.desired.peers ?? []).length === 0) {
-      const prefixed = (snapshot['/interface/wireguard/peers'] ?? []).some((row) =>
-        row.interface === 'wg-mgmt' && String(row.comment ?? '').startsWith(PEER)
-      );
-      const prefixedPpp = (snapshot['/ppp/secret'] ?? []).some((row) =>
-        String(row.comment ?? '').startsWith(PEER)
-      );
-      if (prefixed || prefixedPpp) {
-        await report('blocked', [], 'desired.peers is empty; refusing peer removal', unregistered);
-        return;
-      }
-    }
-    if (pppNameConflict(hub.desired, snapshot)) {
-      await report(
-        'blocked',
-        [],
-        'conflicting PPP secret name without MNSCloud prefix',
-        unregistered,
-      );
-      return;
-    }
-    const blocker = reconcileBlocker(hub.desired, snapshot);
+    const connection = await this.#connect(hub, report);
+    if (!connection) return;
+    const { rest, snapshot, unregistered } = connection;
+    const blocker = preflightBlocker(hub, snapshot);
     if (blocker) {
       await report('blocked', [], blocker, unregistered);
       return;
@@ -1128,106 +1116,34 @@ export class MgmtVpnReconciler {
       await report('blocked', [], removalBlocker, unregistered);
       return;
     }
+    await this.#apply(hub, rest, snapshot, plan, report, unregistered);
+  }
+
+  /** Applies the plan; any failure rolls the executed operations back and is reported. */
+  async #apply(
+    hub: ReconcileHub,
+    rest: RestClient,
+    snapshot: Snapshot,
+    plan: ReconcileOperation[],
+    report: ReconcileReporter,
+    unregistered: unknown[],
+  ) {
     const undo: Array<() => Promise<void>> = [];
     try {
-      const passwords = new Map<string, string>();
-      for (const op of plan) {
-        if (op.path !== '/ppp/secret' || !op.fields?.password) continue;
-        const peer = (hub.desired.peers ?? []).find((p) =>
-          p.protocol === 'sstp' && p.name === op.fields?.name
-        );
-        if (!peer?.addressUUID || peer.secretVersion === undefined) {
-          throw new Error('SSTP peer secret is not configured');
-        }
-        const issuedSecret = await this.options.api.mgmtVpnReconcilePeerSecret(peer.addressUUID);
-        const secret = await this.options.unwrap(issuedSecret.wrapToken);
-        if (!secret.password) throw new Error('SSTP peer secret has no password');
-        passwords.set(String(op.fields.name), secret.password);
-      }
-      const date = (this.options.now ?? (() => new Date()))().toISOString().slice(0, 10);
+      const passwords = await this.#sstpPasswords(hub, plan);
+      const date = this.#now().toISOString().slice(0, 10);
       const backup = `mns-mgmt-vpn-${date}`;
       const files = snapshot['/file'] ?? [];
       const hasBackup = files.some((r) =>
         [backup, `${backup}.backup`, `${backup}.rsc`].includes(String(r.name ?? r.filename ?? ''))
       );
       if (!hasBackup) await saveDailyBackup(rest, backup);
-      for (const op of plan) {
-        if (op.action === 'move') continue;
-        if (op.action === 'add') {
-          const fields = { ...(op.fields ?? {}) };
-          if (op.path === '/ppp/secret' && 'password' in fields) {
-            fields.password = passwords.get(String(fields.name));
-          }
-          const id = await rest.add(op.path, fields, op.placeBefore);
-          if (id) undo.unshift(() => rest.remove(op.path, id));
-        } else if (op.action === 'set') {
-          const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
-          const fields = { ...(op.fields ?? {}) };
-          if (op.path === '/ppp/secret' && 'password' in fields) {
-            fields.password = passwords.get(String(fields.name));
-          }
-          await rest.set(op.path, op.id!, fields);
-          if (old) {
-            const restore: Record<string, unknown> = {};
-            for (const key of Object.keys(fields)) {
-              // RouterOS may omit password from a read; never turn that omission into an
-              // explicit empty password during rollback.
-              if (key === 'password' && !(key in old)) continue;
-              restore[key] = old[key] ?? '';
-            }
-            undo.unshift(() => rest.set(op.path, op.id!, restore));
-          }
-        } else if (op.action === 'remove') {
-          const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
-          await rest.remove(op.path, op.id!);
-          if (old) {
-            const restore = writableRow(op.path, old);
-            undo.unshift(() => rest.add(op.path, restore).then(() => {}));
-          }
-        }
-      }
-      for (let pass = 0; pass < 3; pass++) {
-        const fresh: Record<string, Array<Record<string, unknown>>> = {};
-        for (const path of ['/ip/firewall/filter', '/ip/firewall/nat']) {
-          fresh[path] = await rest.list(path);
-        }
-        const moves = planMoves(renderDesired(hub.desired, fresh), fresh);
-        if (!moves.length) break;
-        for (const move of moves) {
-          const rows = await rest.list(move.path);
-          const index = rows.findIndex((row) => idOf(row) === move.id);
-          const next = index >= 0 && rows[index + 1] ? idOf(rows[index + 1]) : undefined;
-          await rest.move(move.path, move.id!, String(move.fields?.destination));
-          undo.unshift(() => rest.move(move.path, move.id!, next));
-        }
-      }
-      const after: Record<string, Array<Record<string, unknown>>> = {};
-      for (
-        const path of [
-          '/interface/wireguard/peers',
-          '/ppp/secret',
-          '/ppp/profile',
-          '/ip/firewall/address-list',
-          '/ip/firewall/filter',
-          '/ip/firewall/nat',
-          '/file',
-        ]
-      ) after[path] = await rest.list(path);
+      for (const op of plan) await applyOperation(rest, snapshot, op, passwords, undo);
+      await applyMoves(rest, hub, undo);
+      const after = await readSnapshot(rest);
       const remaining = planReconcile(hub.desired, after, hub.excludedNets ?? []);
       if (remaining.length) throw new Error('reconciliation remained non-empty after apply');
-      try {
-        const scripts = await rest.list('/system/script?name=mnscloud-changelog');
-        const script = scripts.find((r) => r.name === 'mnscloud-changelog');
-        if (script) {
-          await rest.set('/system/script', idOf(script), {
-            source: `${
-              String(script.source ?? '')
-            }# ${date} Isolamento por tenant do gateway de acesso sincronizado\n`,
-          });
-        }
-      } catch (e) {
-        this.options.log(`management VPN changelog failed: ${(e as Error).message.slice(0, 200)}`);
-      }
+      await this.#appendChangelog(rest, date);
       await report('applied', plan, null, unregistered);
     } catch (e) {
       const errors: string[] = [];
@@ -1238,15 +1154,166 @@ export class MgmtVpnReconciler {
           errors.push((x as Error).message);
         }
       }
+      const rollback = errors.length ? `; rollback: ${errors.join('; ')}` : '';
       await report(
         'failed',
         plan,
-        `${(e as Error).message}${errors.length ? `; rollback: ${errors.join('; ')}` : ''}`.slice(
-          0,
-          500,
-        ),
+        `${(e as Error).message}${rollback}`.slice(0, 500),
         unregistered,
       );
+    }
+  }
+
+  /** Fetches the secret of every SSTP peer whose PPP secret the plan writes. */
+  async #sstpPasswords(
+    hub: ReconcileHub,
+    plan: ReconcileOperation[],
+  ): Promise<Map<string, string>> {
+    const passwords = new Map<string, string>();
+    for (const op of plan) {
+      if (op.path !== '/ppp/secret' || !op.fields?.password) continue;
+      const peer = (hub.desired.peers ?? []).find((p) =>
+        p.protocol === 'sstp' && p.name === op.fields?.name
+      );
+      if (!peer?.addressUUID || peer.secretVersion === undefined) {
+        throw new Error('SSTP peer secret is not configured');
+      }
+      const issuedSecret = await this.options.api.mgmtVpnReconcilePeerSecret(peer.addressUUID);
+      const secret = await this.options.unwrap(issuedSecret.wrapToken);
+      if (!secret.password) throw new Error('SSTP peer secret has no password');
+      passwords.set(String(op.fields.name), secret.password);
+    }
+    return passwords;
+  }
+
+  async #appendChangelog(rest: RestClient, date: string) {
+    try {
+      const scripts = await rest.list('/system/script?name=mnscloud-changelog');
+      const script = scripts.find((r) => r.name === 'mnscloud-changelog');
+      if (script) {
+        await rest.set('/system/script', idOf(script), {
+          source: `${
+            String(script.source ?? '')
+          }# ${date} Isolamento por tenant do gateway de acesso sincronizado\n`,
+        });
+      }
+    } catch (e) {
+      this.options.log(`management VPN changelog failed: ${(e as Error).message.slice(0, 200)}`);
+    }
+  }
+}
+
+type Snapshot = Record<string, Array<Record<string, unknown>>>;
+type ReconcileReporter = (
+  result: ReconcileResult,
+  plan: ReconcileOperation[],
+  error?: string | null,
+  unregistered?: unknown[],
+) => Promise<void>;
+interface Connection {
+  rest: RestClient;
+  snapshot: Snapshot;
+  unregistered: unknown[];
+}
+
+const SNAPSHOT_PATHS = [
+  '/interface/wireguard/peers',
+  '/ppp/secret',
+  '/ppp/profile',
+  '/ip/firewall/address-list',
+  '/ip/firewall/filter',
+  '/ip/firewall/nat',
+  '/file',
+];
+
+async function readSnapshot(rest: RestClient): Promise<Snapshot> {
+  const snapshot: Snapshot = {};
+  for (const path of SNAPSHOT_PATHS) snapshot[path] = await rest.list(path);
+  return snapshot;
+}
+
+/** The reason the plan must not run on this snapshot, or null. */
+function preflightBlocker(hub: ReconcileHub, snapshot: Snapshot): string | null {
+  if ((hub.desired.peers ?? []).length === 0) {
+    const prefixed = (snapshot['/interface/wireguard/peers'] ?? []).some((row) =>
+      row.interface === 'wg-mgmt' && String(row.comment ?? '').startsWith(PEER)
+    );
+    const prefixedPpp = (snapshot['/ppp/secret'] ?? []).some((row) =>
+      String(row.comment ?? '').startsWith(PEER)
+    );
+    if (prefixed || prefixedPpp) return 'desired.peers is empty; refusing peer removal';
+  }
+  if (pppNameConflict(hub.desired, snapshot)) {
+    return 'conflicting PPP secret name without MNSCloud prefix';
+  }
+  return reconcileBlocker(hub.desired, snapshot);
+}
+
+function withPassword(
+  op: ReconcileOperation,
+  passwords: Map<string, string>,
+): Record<string, unknown> {
+  const fields = { ...(op.fields ?? {}) };
+  if (op.path === '/ppp/secret' && 'password' in fields) {
+    fields.password = passwords.get(String(fields.name));
+  }
+  return fields;
+}
+
+/** Executes one plan operation and queues its undo (most recent first). */
+async function applyOperation(
+  rest: RestClient,
+  snapshot: Snapshot,
+  op: ReconcileOperation,
+  passwords: Map<string, string>,
+  undo: Array<() => Promise<void>>,
+) {
+  if (op.action === 'add') {
+    const id = await rest.add(op.path, withPassword(op, passwords), op.placeBefore);
+    if (id) undo.unshift(() => rest.remove(op.path, id));
+  } else if (op.action === 'set') {
+    const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
+    const fields = withPassword(op, passwords);
+    await rest.set(op.path, op.id!, fields);
+    if (old) {
+      const restore: Record<string, unknown> = {};
+      for (const key of Object.keys(fields)) {
+        // RouterOS may omit password from a read; never turn that omission into an
+        // explicit empty password during rollback.
+        if (key === 'password' && !(key in old)) continue;
+        restore[key] = old[key] ?? '';
+      }
+      undo.unshift(() => rest.set(op.path, op.id!, restore));
+    }
+  } else if (op.action === 'remove') {
+    const old = (snapshot[op.path] ?? []).find((r) => idOf(r) === op.id);
+    await rest.remove(op.path, op.id!);
+    if (old) {
+      const restore = writableRow(op.path, old);
+      undo.unshift(() => rest.add(op.path, restore).then(() => {}));
+    }
+  }
+}
+
+/** Reorders firewall rules until the live order matches the desired one (three passes at most). */
+async function applyMoves(
+  rest: RestClient,
+  hub: ReconcileHub,
+  undo: Array<() => Promise<void>>,
+) {
+  for (let pass = 0; pass < 3; pass++) {
+    const fresh: Snapshot = {};
+    for (const path of ['/ip/firewall/filter', '/ip/firewall/nat']) {
+      fresh[path] = await rest.list(path);
+    }
+    const moves = planMoves(renderDesired(hub.desired, fresh), fresh);
+    if (!moves.length) break;
+    for (const move of moves) {
+      const rows = await rest.list(move.path);
+      const index = rows.findIndex((row) => idOf(row) === move.id);
+      const next = index >= 0 && rows[index + 1] ? idOf(rows[index + 1]) : undefined;
+      await rest.move(move.path, move.id!, String(move.fields?.destination));
+      undo.unshift(() => rest.move(move.path, move.id!, next));
     }
   }
 }

@@ -176,7 +176,9 @@ export interface HostFirewallInput {
 /** nft commands that replace the content of the hub range set (one atomic transaction). */
 export function renderMgmtNetNft(mgmtNet: string | string[] | null): string {
   const lines = [`flush set inet ${HOST_TABLE} mgmtnet4`];
-  const nets = mgmtNet === null ? [] : Array.isArray(mgmtNet) ? mgmtNet : [mgmtNet];
+  let nets: string[] = [];
+  if (Array.isArray(mgmtNet)) nets = mgmtNet;
+  else if (mgmtNet !== null) nets = [mgmtNet];
   for (const value of nets) {
     const cidr = parseCidr(value);
     if (cidr?.family !== 4) throw new Error('Invalid management network');
@@ -221,9 +223,10 @@ export function renderHostNft(input: HostFirewallInput): string {
   const pool4 = parseCidr(input.pool4 ?? DEFAULT_POOL_IPV4)!;
   const pool6 = parseCidr(input.pool6 ?? DEFAULT_POOL_IPV6)!;
   const interfaces = input.mgmtInterfaces ?? [MGMT_IF];
+  const quotedInterfaces = interfaces.map((name) => `"${name}"`);
   const interfaceSet = interfaces.length === 1
-    ? `"${interfaces[0]}"`
-    : `{ ${interfaces.map((name) => `"${name}"`).join(', ')} }`;
+    ? quotedInterfaces[0]
+    : `{ ${quotedInterfaces.join(', ')} }`;
   const masqueradeExclusion = ` oifname != ${interfaceSet}`;
   const networks = input.mgmtNets ?? (input.mgmtNet ? [input.mgmtNet] : []);
   // One accept rule per hub (its range out of its own interface) when the lists pair up.

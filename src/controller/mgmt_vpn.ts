@@ -59,12 +59,9 @@ export function validEndpoint(value: unknown): boolean {
  */
 function parseHub(value: unknown): MgmtVpnDesired['hub'] {
   const hub = value;
-  if (
-    !hub || typeof hub !== 'object' || !UUID.test(String((hub as Record<string, unknown>).uuid))
-  ) {
-    throw new ContractError('Invalid hub uuid');
-  }
+  if (!hub || typeof hub !== 'object') throw new ContractError('Invalid hub uuid');
   const h = hub as Record<string, unknown>;
+  if (typeof h.uuid !== 'string' || !UUID.test(h.uuid)) throw new ContractError('Invalid hub uuid');
   if (!validEndpoint(h.endpoint)) throw new ContractError('Invalid hub endpoint');
   if (typeof h.publicKey !== 'string' || !WG_KEY.test(h.publicKey)) {
     throw new ContractError('Invalid hub public key');
@@ -125,7 +122,9 @@ export function parseMgmtVpn(value: unknown): MgmtVpnDesired | null {
   if (!v || typeof v !== 'object') throw new ContractError('Invalid management VPN');
   // An empty `hubs` falls back to the legacy `hub` (and to "no hub" when that is absent too).
   const multi = Array.isArray(v.hubs) && v.hubs.length > 0;
-  const rawHubs = multi ? v.hubs : (v.hub ? [{ hub: v.hub, sources: v.sources }] : []);
+  let rawHubs: unknown[] = [];
+  if (multi) rawHubs = v.hubs;
+  else if (v.hub) rawHubs = [{ hub: v.hub, sources: v.sources }];
   if (!rawHubs.length) return null;
   const hubs = rawHubs.map((entry: unknown) => {
     if (!entry || typeof entry !== 'object') throw new ContractError('Invalid management VPN hub');
@@ -489,9 +488,9 @@ export class MgmtVpn implements MgmtGate {
   /** Gives each desired hub its interface name: kept, re-mapped from the host, or the next free. */
   async #assignNames(hubs: MgmtVpnDesired['hub'][], links: string[]) {
     const wanted = new Set(hubs.map((hub) => hub.uuid));
-    for (const uuid of [...this.#names.keys()]) {
+    this.#names.forEach((_name, uuid) => {
       if (!wanted.has(uuid)) this.#names.delete(uuid);
-    }
+    });
     const taken = new Set(this.#names.values());
     const pending = hubs.filter((hub) => !this.#names.has(hub.uuid));
     for (const link of links) {
