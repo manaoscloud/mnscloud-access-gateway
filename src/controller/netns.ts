@@ -166,6 +166,11 @@ export interface HostFirewallInput {
   /** Ranges of every hub, in the same order as `mgmtInterfaces` (index i = hub i). */
   mgmtNets?: string[];
   mgmtInterfaces?: string[];
+  /**
+   * `add element` lines of the live sessions (`SessionNetworks.liveElements`). The rebuild deletes
+   * the table, and with it every set element; they go back in the same nft transaction.
+   */
+  liveElements?: string;
 }
 
 /** nft commands that replace the content of the hub range set (one atomic transaction). */
@@ -287,7 +292,7 @@ export function renderHostNft(input: HostFirewallInput): string {
     `    ip6 saddr ${pool6.text} oifname != "${HOST_IF_PREFIX}*"${masqueradeExclusion} masquerade`,
     '  }',
     '}',
-    '',
+    input.liveElements ?? '',
   ].join('\n');
 }
 
@@ -337,6 +342,11 @@ export interface MgmtGate {
 /** Allocates slots and applies/removes session networks with the privileged runner. */
 export class SessionNetworks {
   #used = new Set<number>();
+  /** Live sessions by slot: what a host table rebuild must put back. */
+  #live = new Map<
+    number,
+    { net: SessionNet; target: SessionTarget; mgmt: MgmtSessionTarget | null }
+  >();
   constructor(
     private readonly run: Runner,
     private readonly capacity: number,
@@ -359,6 +369,7 @@ export class SessionNetworks {
     if (index >= this.capacity) throw new Error('No free session slot');
     this.#used.add(index);
     const net = sessionNetwork(connectionUUID, index, this.pool4, this.pool6);
+    this.#live.set(index, { net, target, mgmt });
     try {
       for (const argv of renderNetnsSetup(net)) await this.#must(argv);
       await this.#must(
@@ -387,6 +398,16 @@ export class SessionNetworks {
     ).catch(() => {});
     for (const argv of renderNetnsTeardown(net)) await this.run(argv).catch(() => {});
     this.#used.delete(net.index);
+    this.#live.delete(net.index);
+  }
+
+  /** Host set elements of every live session (sessions4/6, mgmtsessions4, mgmtsnat4). */
+  liveElements(): string {
+    return [...this.#live.values()].map(({ net, target, mgmt }) =>
+      mgmt
+        ? renderMgmtSessionElement(net, target, mgmt, 'add')
+        : renderHostSessionElement(net, target, 'add')
+    ).join('');
   }
 
   async #must(argv: string[], stdin?: string) {

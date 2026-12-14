@@ -24,6 +24,9 @@ function log(message: string) {
   console.log(`[mnscloud-access-gateway] ${message}`);
 }
 
+/** Elements of the live sessions, put back whenever the host table is rebuilt. */
+let liveElements: () => string = () => '';
+
 async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
   const mgmtNets = mgmtVpn?.mgmtNets;
   const mgmtInterfaces = mgmtVpn?.interfaceNames;
@@ -36,6 +39,7 @@ async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
     mgmtNet: mgmtVpn?.mgmtNet ?? null,
     mgmtNets: mgmtNets?.length ? mgmtNets : undefined,
     mgmtInterfaces: mgmtInterfaces?.length ? mgmtInterfaces : undefined,
+    liveElements: liveElements(),
   });
   const result = await denoRunner(['nft', '-f', '-'], script);
   if (result.code !== 0) throw new Error(`host firewall not applied: ${result.stderr}`);
@@ -96,6 +100,7 @@ async function main() {
     config.sessionNetwork.ipv6,
     mgmtVpn,
   );
+  liveElements = () => networks.liveElements();
   const hub = new ConnectorHub({
     gatewayKey: config.gatewayKey,
     api,

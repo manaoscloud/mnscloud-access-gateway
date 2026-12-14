@@ -643,3 +643,35 @@ Deno.test('mgmt vpn hubs: require compares the exact firewall ranges, validation
     /overlap/,
   );
 });
+
+Deno.test('mgmt vpn: a host table rebuild (hub added) puts the live sessions back in the same script', async () => {
+  const runner: Runner = () => Promise.resolve({ code: 0, stderr: '' });
+  const gate = { require: () => Promise.resolve() };
+  const networks = new SessionNetworks(runner, 4, undefined, undefined, gate);
+  const target = { address: `${NET}.1.20`, port: 22 };
+  const mgmt = { hubUUID: HUB, source: `${NET}.200.2` };
+  const live = await networks.create(UUID, target, mgmt);
+  const direct = await networks.create(UUID.replace('0', '1'), {
+    address: '203.0.113.10',
+    port: 22,
+  });
+  const gone = await networks.create(UUID.replace('0', '2'), { address: '203.0.113.11', port: 22 });
+  await networks.destroy(gone, { address: '203.0.113.11', port: 22 });
+  const script = renderHostNft({
+    denylist: buildDenylist({ environment: 'production' }),
+    edgeSources: [],
+    listenPort: 7443,
+    mgmtNets: [`${NET}.0.0/16`, `${OTHER}.0.0/16`],
+    mgmtInterfaces: ['mnsagw-mgmt', 'mnsagw-mgmt1'],
+    liveElements: networks.liveElements(),
+  });
+  const rebuilt = script.indexOf('delete table');
+  assert(rebuilt >= 0);
+  assert(
+    script.indexOf(renderMgmtSessionElement(live, target, mgmt, 'add')) > script.indexOf('\n}\n'),
+  );
+  assert(script.includes(`mgmtsessions4 { "${live.hostIf}" . ${NET}.1.20 . 22 }`));
+  assert(script.includes(`mgmtsnat4 { "${live.hostIf}" : ${NET}.200.2 }`));
+  assert(script.includes(`sessions4 { "${direct.hostIf}" . 203.0.113.10 . 22 }`));
+  assert(!script.includes('203.0.113.11'));
+});
