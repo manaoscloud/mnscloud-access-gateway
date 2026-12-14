@@ -22,6 +22,7 @@ export const NETNS_PREFIX = 'mnsagw-';
 export const HOST_IF_PREFIX = 'agwh';
 export const NS_IF_PREFIX = 'agwn';
 export const MGMT_IF = 'mnsagw-mgmt';
+export const MGMT_IF_PREFIX = 'mns-mgmt';
 export const DEFAULT_POOL_IPV4 = '100.127.192.0/18';
 export const DEFAULT_POOL_IPV6 = 'fd6d:6e73:6177::/48';
 
@@ -163,13 +164,16 @@ export interface HostFirewallInput {
   pool6?: string;
   /** Hub management range (`mgmt_vpn`); null/absent while no hub is configured. */
   mgmtNet?: string | null;
+  mgmtNets?: string[];
+  mgmtInterfaces?: string[];
 }
 
 /** nft commands that replace the content of the hub range set (one atomic transaction). */
-export function renderMgmtNetNft(mgmtNet: string | null): string {
+export function renderMgmtNetNft(mgmtNet: string | string[] | null): string {
   const lines = [`flush set inet ${HOST_TABLE} mgmtnet4`];
-  if (mgmtNet !== null) {
-    const cidr = parseCidr(mgmtNet);
+  const nets = mgmtNet === null ? [] : Array.isArray(mgmtNet) ? mgmtNet : [mgmtNet];
+  for (const value of nets) {
+    const cidr = parseCidr(value);
     if (cidr?.family !== 4) throw new Error('Invalid management network');
     lines.push(`add element inet ${HOST_TABLE} mgmtnet4 { ${cidr.text} }`);
   }
@@ -180,6 +184,7 @@ export function renderMgmtNetNft(mgmtNet: string | null): string {
 export interface MgmtSessionTarget {
   hubUUID: string;
   source: string;
+  interfaceName?: string;
 }
 
 /**
@@ -211,6 +216,21 @@ export function renderMgmtSessionElement(
 export function renderHostNft(input: HostFirewallInput): string {
   const pool4 = parseCidr(input.pool4 ?? DEFAULT_POOL_IPV4)!;
   const pool6 = parseCidr(input.pool6 ?? DEFAULT_POOL_IPV6)!;
+  const interfaces = input.mgmtInterfaces ?? [MGMT_IF];
+  const interfaceSet = interfaces.length === 1
+    ? `"${interfaces[0]}"`
+    : `{ ${interfaces.map((name) => `"${name}"`).join(', ')} }`;
+  const masqueradeExclusion = interfaces.length === 1 ? ` oifname != "${interfaces[0]}"` : '';
+  const networks = input.mgmtNets ?? (input.mgmtNet ? [input.mgmtNet] : []);
+  const mgmtAcceptRules = interfaces.length > 1 && networks.length === interfaces.length
+    ? networks.map((network, index) =>
+      `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr ${network} oifname "${
+        interfaces[index]
+      }" accept`
+    )
+    : [
+      `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr @mgmtnet4 oifname ${interfaceSet} accept`,
+    ];
   const t = HOST_TABLE;
   return [
     'table inet ' + t + ' {}',
@@ -229,7 +249,7 @@ export function renderHostNft(input: HostFirewallInput): string {
     '  set sessions4 { type ifname . ipv4_addr . inet_service; }',
     '  set sessions6 { type ifname . ipv6_addr . inet_service; }',
     `  set mgmtnet4 { type ipv4_addr; flags interval; auto-merge;${
-      input.mgmtNet ? elements([parseCidr(input.mgmtNet)!], 4) : ''
+      elements(networks.map((value) => parseCidr(value)!), 4)
     } }`,
     '  set mgmtsessions4 { type ifname . ipv4_addr . inet_service; }',
     '  map mgmtsnat4 { type ifname : ipv4_addr; }',
@@ -251,8 +271,8 @@ export function renderHostNft(input: HostFirewallInput): string {
     '    iifname . ip6 daddr . tcp dport @sessions6 ip6 daddr @lab6 accept',
     // Management VPN: only a mgmt_vpn session, to the hub range, out of the VPN interface. Nothing
     // else may leave by that interface, whatever the other sets say.
-    `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr @mgmtnet4 oifname "${MGMT_IF}" accept`,
-    `    oifname "${MGMT_IF}" drop`,
+    ...mgmtAcceptRules,
+    `    oifname ${interfaceSet} drop`,
     '    ip daddr @deny4 drop',
     '    ip6 daddr @deny6 drop',
     '    iifname . ip daddr . tcp dport @sessions4 accept',
@@ -262,9 +282,9 @@ export function renderHostNft(input: HostFirewallInput): string {
     '    type nat hook postrouting priority srcnat; policy accept;',
     // Per-session source address of the owner; never masqueraded (the hub forwards a tenant's
     // source only to that tenant's addresses).
-    `    oifname "${MGMT_IF}" snat ip to iifname map @mgmtsnat4`,
-    `    ip saddr ${pool4.text} oifname != "${HOST_IF_PREFIX}*" oifname != "${MGMT_IF}" masquerade`,
-    `    ip6 saddr ${pool6.text} oifname != "${HOST_IF_PREFIX}*" oifname != "${MGMT_IF}" masquerade`,
+    `    oifname ${interfaceSet} snat ip to iifname map @mgmtsnat4`,
+    `    ip saddr ${pool4.text} oifname != "${HOST_IF_PREFIX}*"${masqueradeExclusion} masquerade`,
+    `    ip6 saddr ${pool6.text} oifname != "${HOST_IF_PREFIX}*"${masqueradeExclusion} masquerade`,
     '  }',
     '}',
     '',
@@ -312,6 +332,7 @@ export class MgmtVpnUnavailable extends Error {
 export interface MgmtGate {
   /** Throws `MgmtVpnUnavailable` unless hub, destination range and source are all in place. */
   require(hubUUID: string, destination: string, source: string): Promise<void>;
+  interfaceFor?(hubUUID: string): string;
 }
 
 /** Allocates slots and applies/removes session networks with the privileged runner. */
@@ -333,6 +354,9 @@ export class SessionNetworks {
     if (mgmt) {
       if (!this.mgmt) throw new MgmtVpnUnavailable();
       await this.mgmt.require(mgmt.hubUUID, target.address, mgmt.source);
+      if (this.mgmt.interfaceFor) {
+        mgmt = { ...mgmt, interfaceName: this.mgmt.interfaceFor(mgmt.hubUUID) };
+      }
     }
     let index = 0;
     while (this.#used.has(index)) index++;

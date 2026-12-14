@@ -797,7 +797,12 @@ Base `/api/v1/access/runtime`. The gateway polls the first route at start and ev
 `mgmt_vpn` assignment names a source that is not on the interface yet).
 
 - `GET /mgmt-vpn`: `data` is `{ "hub": null }` (no hub bound to this gateway: the gateway deletes its
-  interface) or
+  interfaces), the legacy single-hub object below, or the V2 object
+  `{ "hubs": [{ "hub": <hub>, "sources": ["<IPv4>", "..."] }], "hub": <first hub>,
+  "sources": ["<first-hub IPv4>", "..."] }`. Hubs are ordered by priority; each hub has its own
+  WireGuard interface (`mns-mgmt0`, `mns-mgmt1`, ...), routes, source addresses and management range.
+  The legacy `hub` and `sources` fields are retained so an older gateway can continue using the first
+  hub.
 
   ```json
   {
@@ -817,6 +822,11 @@ Base `/api/v1/access/runtime`. The gateway polls the first route at start and ev
 - `POST /mgmt-vpn/key` body `{ "publicKey": "<44 chars base64>" }`: the gateway's WireGuard public
   key, sent once per process start and after a key change (idempotent). The private key is generated
   on the host (`wg genkey`, `/var/lib/mnscloud/access-gateway/mgmt-vpn.key`, 0600) and never leaves it.
+
+- `GET /mgmt-vpn/reconcile?hubUuid=<uuid>` selects one hub for reconcile and state reads. Omitting
+  `hubUuid` preserves the single-hub behavior and selects the first hub. The gateway calls this route
+  once per configured hub and includes the selected `hubUuid` in reconcile and state reports; an
+  unavailable hub does not prevent another hub from being reconciled.
 
 ## WebSocket (browser <-> edge <-> gateway)
 

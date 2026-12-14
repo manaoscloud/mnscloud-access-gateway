@@ -55,7 +55,8 @@ export interface ReconcileHub {
   desiredDigest: string;
 }
 export interface ReconcileApi {
-  mgmtVpnReconcile(): Promise<unknown>;
+  mgmtVpnReconcile(hubUuid?: string): Promise<unknown>;
+  mgmtVpn?(): Promise<unknown>;
   mgmtVpnReconcileCredential(): Promise<{ wrapToken: string; username?: string | null }>;
   mgmtVpnReconcilePeerSecret(addressUuid: string): Promise<{ wrapToken: string }>;
   mgmtVpnReconcileReport(body: Record<string, unknown>): Promise<void>;
@@ -811,6 +812,23 @@ function observeTarget(
     endpoint: peerEndpoint(peer, session),
   };
 }
+
+async function configuredHubIds(api: ReconcileApi): Promise<string[] | null> {
+  if (!api.mgmtVpn) return null;
+  const raw = await api.mgmtVpn();
+  if (!raw || typeof raw !== 'object') return [];
+  const value = raw as {
+    hubs?: Array<{ hub?: { uuid?: unknown } }>;
+    hub?: { uuid?: unknown } | null;
+  };
+  if (Array.isArray(value.hubs)) {
+    return value.hubs.map((item) => item.hub?.uuid).filter((id): id is string =>
+      typeof id === 'string'
+    );
+  }
+  return value.hub?.uuid && typeof value.hub.uuid === 'string' ? [value.hub.uuid] : [];
+}
+
 export class MgmtVpnReconciler {
   #lastDigest = '';
   #lastRun = 0;
@@ -849,9 +867,26 @@ export class MgmtVpnReconciler {
   async #runState() {
     const api = this.options.api;
     if (!api.mgmtVpnReconcileState) return;
+    let ids: string[] | null;
+    try {
+      ids = await configuredHubIds(api);
+    } catch (e) {
+      this.options.log(`management VPN state API failed: ${(e as Error).message.slice(0, 200)}`);
+      return;
+    }
+    if (ids && ids.length > 1) {
+      for (const id of ids) await this.#runStateForHub(id);
+      return;
+    }
+    await this.#runStateForHub(ids?.[0]);
+  }
+
+  async #runStateForHub(hubUuid?: string) {
+    const api = this.options.api;
+    if (!api.mgmtVpnReconcileState) return;
     let raw: unknown;
     try {
-      raw = await this.options.api.mgmtVpnReconcile();
+      raw = await api.mgmtVpnReconcile(hubUuid);
     } catch (e) {
       this.options.log(`management VPN state API failed: ${(e as Error).message.slice(0, 200)}`);
       return;
@@ -940,9 +975,26 @@ export class MgmtVpnReconciler {
     }
   }
   async #run(force: boolean) {
+    let ids: string[] | null;
+    try {
+      ids = await configuredHubIds(this.options.api);
+    } catch (e) {
+      this.options.log(
+        `management VPN reconcile API failed: ${(e as Error).message.slice(0, 200)}`,
+      );
+      return;
+    }
+    if (ids && ids.length > 1) {
+      for (const id of ids) await this.#runHub(force, id);
+      return;
+    }
+    await this.#runHub(force, ids?.[0]);
+  }
+
+  async #runHub(force: boolean, hubUuid?: string) {
     let raw: unknown;
     try {
-      raw = await this.options.api.mgmtVpnReconcile();
+      raw = await this.options.api.mgmtVpnReconcile(hubUuid);
     } catch (e) {
       this.options.log(
         `management VPN reconcile API failed: ${(e as Error).message.slice(0, 200)}`,

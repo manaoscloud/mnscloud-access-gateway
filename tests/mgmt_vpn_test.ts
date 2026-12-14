@@ -124,6 +124,42 @@ Deno.test('mgmt vpn: API answer validation', () => {
   );
 });
 
+Deno.test('mgmt vpn: V2 hubs keep legacy fields and render isolated interfaces', () => {
+  const second = {
+    ...hubAnswer([`${NET}.201.2`]).hub,
+    uuid: '6e2d2d2f-3c2f-5b64-9a4b-7b5a0d1b2c33',
+    publicKey: 'D'.repeat(43) + '=',
+    mgmtNet: `${OTHER}.0.0/16`,
+    gatewayNet: `${OTHER}.201.0/24`,
+  };
+  const desired = parseMgmtVpn({
+    hubs: [{ hub: hubAnswer([]).hub, sources: [`${NET}.200.2`] }, {
+      hub: second,
+      sources: [`${OTHER}.201.2`],
+    }],
+    hub: hubAnswer([]).hub,
+    sources: [],
+  })!;
+  assertEquals(desired.hub.uuid, HUB);
+  assertEquals(desired.hubs?.length, 2);
+  const commands = renderMgmtVpnApply(
+    desired.hubs![1],
+    { exists: false, addresses: [], peers: [] },
+    '/k',
+    'mns-mgmt1',
+  );
+  assert(commands[0].includes('mns-mgmt1'));
+  const nft = renderHostNft({
+    denylist: buildDenylist({ environment: 'production' }),
+    edgeSources: [],
+    listenPort: 7443,
+    mgmtNets: [`${NET}.0.0/16`, `${OTHER}.0.0/16`],
+    mgmtInterfaces: ['mns-mgmt0', 'mns-mgmt1'],
+  });
+  assert(nft.includes('oifname "mns-mgmt0" accept'));
+  assert(nft.includes('oifname "mns-mgmt1" accept'));
+});
+
 Deno.test('mgmt vpn: renderers produce the wg/ip argv', () => {
   const desired = parseMgmtVpn(hubAnswer([`${NET}.200.2`, `${NET}.200.3`]))!;
   const argv = renderMgmtVpnApply(desired, {

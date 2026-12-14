@@ -25,6 +25,8 @@ function log(message: string) {
 }
 
 async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
+  const mgmtNets = mgmtVpn?.mgmtNets;
+  const mgmtInterfaces = mgmtVpn?.interfaceNames;
   const script = renderHostNft({
     denylist: buildDenylist(config),
     edgeSources: config.edgeSources.map((c) => parseCidr(c)!),
@@ -32,10 +34,12 @@ async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
     pool4: config.sessionNetwork.ipv4,
     pool6: config.sessionNetwork.ipv6,
     mgmtNet: mgmtVpn?.mgmtNet ?? null,
+    mgmtNets: mgmtNets?.length ? mgmtNets : undefined,
+    mgmtInterfaces: mgmtInterfaces?.length ? mgmtInterfaces : undefined,
   });
   const result = await denoRunner(['nft', '-f', '-'], script);
   if (result.code !== 0) throw new Error(`host firewall not applied: ${result.stderr}`);
-  mgmtVpn?.markNftApplied(mgmtVpn.mgmtNet);
+  mgmtVpn?.markNftApplied(mgmtNets?.length ? mgmtNets.join(',') : null);
 }
 
 /** Leftovers of a previous controller (crash, kill): no worker or namespace survives it. */
@@ -177,6 +181,8 @@ async function main() {
     }
   };
   mgmtVpn.start();
+  await mgmtVpn.sync();
+  await applyHostFirewall(config, mgmtVpn);
   reconciler.start();
   await heartbeat();
   setInterval(heartbeat, 30000);

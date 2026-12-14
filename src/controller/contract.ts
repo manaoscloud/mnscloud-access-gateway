@@ -71,6 +71,11 @@ export interface MgmtVpnDesired {
     gatewayNet: string;
   };
   sources: string[];
+  /** New APIs return every hub; `hub`/`sources` remain the first hub for old callers. */
+  hubs?: Array<{
+    hub: MgmtVpnDesired['hub'];
+    sources: string[];
+  }>;
 }
 
 /** Extra single-use ticket to attach a browser to a live connection (support sessions). */
