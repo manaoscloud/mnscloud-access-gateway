@@ -22,7 +22,6 @@ export const NETNS_PREFIX = 'mnsagw-';
 export const HOST_IF_PREFIX = 'agwh';
 export const NS_IF_PREFIX = 'agwn';
 export const MGMT_IF = 'mnsagw-mgmt';
-export const MGMT_IF_PREFIX = 'mns-mgmt';
 export const DEFAULT_POOL_IPV4 = '100.127.192.0/18';
 export const DEFAULT_POOL_IPV6 = 'fd6d:6e73:6177::/48';
 
@@ -164,6 +163,7 @@ export interface HostFirewallInput {
   pool6?: string;
   /** Hub management range (`mgmt_vpn`); null/absent while no hub is configured. */
   mgmtNet?: string | null;
+  /** Ranges of every hub, in the same order as `mgmtInterfaces` (index i = hub i). */
   mgmtNets?: string[];
   mgmtInterfaces?: string[];
 }
@@ -184,7 +184,6 @@ export function renderMgmtNetNft(mgmtNet: string | string[] | null): string {
 export interface MgmtSessionTarget {
   hubUUID: string;
   source: string;
-  interfaceName?: string;
 }
 
 /**
@@ -220,8 +219,9 @@ export function renderHostNft(input: HostFirewallInput): string {
   const interfaceSet = interfaces.length === 1
     ? `"${interfaces[0]}"`
     : `{ ${interfaces.map((name) => `"${name}"`).join(', ')} }`;
-  const masqueradeExclusion = interfaces.length === 1 ? ` oifname != "${interfaces[0]}"` : '';
+  const masqueradeExclusion = ` oifname != ${interfaceSet}`;
   const networks = input.mgmtNets ?? (input.mgmtNet ? [input.mgmtNet] : []);
+  // One accept rule per hub (its range out of its own interface) when the lists pair up.
   const mgmtAcceptRules = interfaces.length > 1 && networks.length === interfaces.length
     ? networks.map((network, index) =>
       `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr ${network} oifname "${
@@ -332,7 +332,6 @@ export class MgmtVpnUnavailable extends Error {
 export interface MgmtGate {
   /** Throws `MgmtVpnUnavailable` unless hub, destination range and source are all in place. */
   require(hubUUID: string, destination: string, source: string): Promise<void>;
-  interfaceFor?(hubUUID: string): string;
 }
 
 /** Allocates slots and applies/removes session networks with the privileged runner. */
@@ -354,9 +353,6 @@ export class SessionNetworks {
     if (mgmt) {
       if (!this.mgmt) throw new MgmtVpnUnavailable();
       await this.mgmt.require(mgmt.hubUUID, target.address, mgmt.source);
-      if (this.mgmt.interfaceFor) {
-        mgmt = { ...mgmt, interfaceName: this.mgmt.interfaceFor(mgmt.hubUUID) };
-      }
     }
     let index = 0;
     while (this.#used.has(index)) index++;

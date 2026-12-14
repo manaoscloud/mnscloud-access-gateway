@@ -57,7 +57,9 @@ export interface ReconcileHub {
 export interface ReconcileApi {
   mgmtVpnReconcile(hubUuid?: string): Promise<unknown>;
   mgmtVpn?(): Promise<unknown>;
-  mgmtVpnReconcileCredential(): Promise<{ wrapToken: string; username?: string | null }>;
+  mgmtVpnReconcileCredential(
+    hubUuid?: string,
+  ): Promise<{ wrapToken: string; username?: string | null }>;
   mgmtVpnReconcilePeerSecret(addressUuid: string): Promise<{ wrapToken: string }>;
   mgmtVpnReconcileReport(body: Record<string, unknown>): Promise<void>;
   mgmtVpnReconcileState?(body: Record<string, unknown>): Promise<void>;
@@ -830,8 +832,8 @@ async function configuredHubIds(api: ReconcileApi): Promise<string[] | null> {
 }
 
 export class MgmtVpnReconciler {
-  #lastDigest = '';
-  #lastRun = 0;
+  /** Cadence per hub: one hub's digest/run never silences another. */
+  readonly #cadence = new Map<string, { digest: string; run: number }>();
   #running = false;
   #stateTimer: ReturnType<typeof setInterval> | null = null;
   readonly #stateMemory = new Map<string, StateMemory>();
@@ -896,7 +898,7 @@ export class MgmtVpnReconciler {
     if (!hub || hub.mode === 'off' || !Array.isArray(hub.stateTargets)) return;
     let rest: RestClient;
     try {
-      const issued = await this.options.api.mgmtVpnReconcileCredential();
+      const issued = await this.options.api.mgmtVpnReconcileCredential(hub.uuid);
       const unwrapped = await this.options.unwrap(issued.wrapToken);
       const credential = {
         ...unwrapped,
@@ -1004,7 +1006,8 @@ export class MgmtVpnReconciler {
     const hub = (raw as { hub?: ReconcileHub } | null)?.hub;
     if (!hub) return;
     const now = (this.options.now ?? (() => new Date()))().getTime();
-    if (!force && hub.desiredDigest === this.#lastDigest && now - this.#lastRun < 600000) return;
+    const last = this.#cadence.get(hub.uuid);
+    if (!force && last && hub.desiredDigest === last.digest && now - last.run < 600000) return;
     const report = async (
       result: ReconcileResult,
       plan: ReconcileOperation[],
@@ -1028,8 +1031,7 @@ export class MgmtVpnReconciler {
         );
       }
     };
-    this.#lastDigest = hub.desiredDigest;
-    this.#lastRun = now;
+    this.#cadence.set(hub.uuid, { digest: hub.desiredDigest, run: now });
     if (hub.mode === 'off') return;
     if (!HEX64.test(hub.apiTlsSha256)) {
       await report('blocked', [], 'Reconcile TLS pin is invalid');
@@ -1040,7 +1042,7 @@ export class MgmtVpnReconciler {
     let unregistered: unknown[] = [];
     let issued: { wrapToken: string; username?: string | null };
     try {
-      issued = await this.options.api.mgmtVpnReconcileCredential();
+      issued = await this.options.api.mgmtVpnReconcileCredential(hub.uuid);
     } catch (e) {
       this.options.log(
         `management VPN credential API failed: ${(e as Error).message.slice(0, 200)}`,

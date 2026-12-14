@@ -909,3 +909,56 @@ Deno.test('mgmt reconcile surfaces a short RouterOS error message', async () => 
     await srv.close();
   }
 });
+
+Deno.test('mgmt reconcile runs once per hub with its own credential, digest and failures', async () => {
+  const hubIds = ['5d1c1c1e-2b1e-4a53-8f3a-6a4f9c0a1b22', '6e2d2d2f-3c2f-5b64-9a4b-7b5a0d1b2c33'];
+  const digests = new Map<string, string>();
+  const credentialFor: Array<string | undefined> = [];
+  const asked: Array<string | undefined> = [];
+  const reports: Record<string, unknown>[] = [];
+  let failSecond = true;
+  const reconciler = new MgmtVpnReconciler({
+    api: {
+      mgmtVpn: () => Promise.resolve({ hubs: hubIds.map((uuid) => ({ hub: { uuid } })) }),
+      mgmtVpnReconcile: (hubUuid) => {
+        asked.push(hubUuid);
+        return Promise.resolve({
+          hub: {
+            uuid: hubUuid,
+            mode: 'report',
+            apiAddress: '10.98.0.1',
+            apiTlsSha256: 'a'.repeat(64),
+            desired,
+            desiredDigest: digests.get(hubUuid!) ?? `${hubUuid}`,
+          },
+        });
+      },
+      mgmtVpnReconcileCredential: (hubUuid) => {
+        credentialFor.push(hubUuid);
+        if (hubUuid === hubIds[1] && failSecond) return Promise.reject(new Error('vault down'));
+        return Promise.resolve({ wrapToken: 'wrap', username: 'mns-platform' });
+      },
+      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer' }),
+      mgmtVpnReconcileReport: (body) => {
+        reports.push(body);
+        return Promise.resolve();
+      },
+    },
+    unwrap: () => Promise.resolve({ password: MEMORY_SECRET }),
+    rest: () => Promise.resolve(new FakeChr().client()),
+    log: () => {},
+    now: () => new Date('2026-12-12T10:00:00Z'),
+  });
+  await reconciler.sync();
+  assertEquals(asked, hubIds);
+  assertEquals(credentialFor, hubIds); // each hub asks its own credential
+  assertEquals(reports.map((r) => r.hubUuid), [hubIds[0]]); // the failing hub did not stop the first
+  // unchanged digests inside the window: nothing runs again
+  await reconciler.sync();
+  assertEquals(credentialFor.length, 2);
+  // only the first hub's digest changes: only it runs again (the cadence is per hub)
+  digests.set(hubIds[0], 'c'.repeat(64));
+  failSecond = false;
+  await reconciler.sync();
+  assertEquals(credentialFor, [...hubIds, hubIds[0]]);
+});

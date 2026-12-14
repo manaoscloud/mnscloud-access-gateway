@@ -215,3 +215,44 @@ Deno.test('management VPN probe reports a silent server as timeout and a closed 
   }
   assertEquals((await probeSshBanner({ address: '127.0.0.1', port }, 1000)).error, 'refused');
 });
+
+Deno.test('management VPN state is read per hub with its credential; one failing hub does not stop the other', async () => {
+  const ids = ['44444444-4444-4444-8444-444444444444', '55555555-5555-4555-8555-555555555555'];
+  const credentialFor: Array<string | undefined> = [];
+  const states: Array<Record<string, unknown>> = [];
+  const reconciler = new MgmtVpnReconciler({
+    api: {
+      mgmtVpn: () => Promise.resolve({ hubs: ids.map((uuid) => ({ hub: { uuid } })) }),
+      mgmtVpnReconcile: (hubUuid) =>
+        Promise.resolve({
+          hub: {
+            uuid: hubUuid,
+            mode: 'report',
+            apiAddress: '127.0.0.1',
+            apiTlsSha256: 'a'.repeat(64),
+            desired: { gatewayNet: GATEWAY_NET },
+            desiredDigest: 'b'.repeat(64),
+            stateTargets: [],
+          },
+        }),
+      mgmtVpnReconcileCredential: (hubUuid) => {
+        credentialFor.push(hubUuid);
+        return hubUuid === ids[0]
+          ? Promise.reject(new Error('vault down'))
+          : Promise.resolve({ wrapToken: 'wrap' });
+      },
+      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer' }),
+      mgmtVpnReconcileReport: () => Promise.resolve(),
+      mgmtVpnReconcileState: (body) => {
+        states.push(body);
+        return Promise.resolve();
+      },
+    },
+    unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'unused' }),
+    rest: () => Promise.resolve(noWrites),
+    log: () => {},
+  });
+  await reconciler.stateSync();
+  assertEquals(credentialFor, ids);
+  assertEquals(states.map((s) => s.hubUuid), [ids[1]]);
+});

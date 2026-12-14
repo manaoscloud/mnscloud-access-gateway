@@ -78,13 +78,15 @@ async function main() {
     rest: pinnedRouterOsRest,
     log,
   });
-  const mgmtVpn = new MgmtVpn({
+  const mgmtVpn: MgmtVpn = new MgmtVpn({
     api,
     run: denoRunner,
     capture: denoCapture,
     keys: new FileKeyStore(),
     log,
     reconcile: reconciler,
+    // A hub that appears or goes needs its accept rule and masquerade exclusion before it is ready.
+    applyFirewall: () => applyHostFirewall(config, mgmtVpn),
   });
   await applyHostFirewall(config);
   const networks = new SessionNetworks(
@@ -181,8 +183,6 @@ async function main() {
     }
   };
   mgmtVpn.start();
-  await mgmtVpn.sync();
-  await applyHostFirewall(config, mgmtVpn);
   reconciler.start();
   await heartbeat();
   setInterval(heartbeat, 30000);
