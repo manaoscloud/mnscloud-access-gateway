@@ -143,8 +143,8 @@ WireGuard peers plus SSTP peers (`name`, `address`, `ownerLabel` and `secretVers
 peers with `secretVersion > 0` are managed. Its digest is SHA-256 of canonical JSON with sorted
 object keys.
 
-When the hub is configured, `POST /mgmt-vpn/reconcile/credential` receives `{ "deviceUuid",
-"credentialUuid" }` and returns a single-use `{ "wrapToken", "ttlSeconds" }`. The gateway unwraps
+When the hub is configured, `POST /mgmt-vpn/reconcile/credential?hubUuid=<uuid>` (the query
+selects the hub whose platform device credential is issued; omitted: the first hub) returns a single-use `{ "wrapToken", "ttlSeconds" }`. The gateway unwraps
 it through OpenVault and keeps the username/password only in memory. It connects to
 `https://<apiAddress>/rest` with Basic authentication and a 15-second request timeout. Deno does
 not expose the peer certificate from `fetch`: the gateway first performs an `openssl s_client`
@@ -797,7 +797,12 @@ Base `/api/v1/access/runtime`. The gateway polls the first route at start and ev
 `mgmt_vpn` assignment names a source that is not on the interface yet).
 
 - `GET /mgmt-vpn`: `data` is `{ "hub": null }` (no hub bound to this gateway: the gateway deletes its
-  interface) or
+  interfaces), the legacy single-hub object below, or the V2 object
+  `{ "hubs": [{ "hub": <hub>, "sources": ["<IPv4>", "..."] }], "hub": <first hub>,
+  "sources": ["<first-hub IPv4>", "..."] }`. Hubs are ordered by priority; each hub has its own
+  WireGuard interface (`mnsagw-mgmt`, `mnsagw-mgmt1`, ...), routes, source addresses and management range.
+  The legacy `hub` and `sources` fields are retained so an older gateway can continue using the first
+  hub.
 
   ```json
   {
@@ -817,6 +822,21 @@ Base `/api/v1/access/runtime`. The gateway polls the first route at start and ev
 - `POST /mgmt-vpn/key` body `{ "publicKey": "<44 chars base64>" }`: the gateway's WireGuard public
   key, sent once per process start and after a key change (idempotent). The private key is generated
   on the host (`wg genkey`, `/var/lib/mnscloud/access-gateway/mgmt-vpn.key`, 0600) and never leaves it.
+
+- `GET /mgmt-vpn/reconcile?hubUuid=<uuid>` selects one hub for reconcile and state reads, and
+  `POST /mgmt-vpn/reconcile/credential?hubUuid=<uuid>` issues that hub's REST credential. Omitting
+  `hubUuid` preserves the single-hub behavior and selects the first hub. The gateway calls these
+  routes once per configured hub (with its own credential and its own digest/cadence) and includes
+  `hubUuid` in reconcile and state reports; a failing hub does not prevent another hub from being
+  reconciled.
+- Interfaces: the first hub keeps the legacy interface `mnsagw-mgmt` (never renamed while the
+  gateway runs), each additional hub gets the next free name (`mnsagw-mgmt1`, `mnsagw-mgmt2`, ...),
+  mapped by hub UUID and re-mapped after a restart from the hub public key on the existing links.
+  Adding, removing or reordering hubs creates or removes only the affected interface; management
+  links no hub owns are removed, and the host nft is re-rendered (accept rule per hub interface,
+  masquerade excluded on all of them) before the hub is ready. Overlapping `mgmtNet` between hubs
+  is refused. An empty `hubs` falls back to `hub`; going back from `hubs[]` to a single `hub`
+  keeps the first hub's interface and removes the others.
 
 ## WebSocket (browser <-> edge <-> gateway)
 

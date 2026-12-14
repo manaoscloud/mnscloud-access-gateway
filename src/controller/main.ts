@@ -24,7 +24,12 @@ function log(message: string) {
   console.log(`[mnscloud-access-gateway] ${message}`);
 }
 
+/** Elements of the live sessions, put back whenever the host table is rebuilt. */
+let liveElements: () => string = () => '';
+
 async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
+  const mgmtNets = mgmtVpn?.mgmtNets;
+  const mgmtInterfaces = mgmtVpn?.interfaceNames;
   const script = renderHostNft({
     denylist: buildDenylist(config),
     edgeSources: config.edgeSources.map((c) => parseCidr(c)!),
@@ -32,10 +37,13 @@ async function applyHostFirewall(config: GatewayConfig, mgmtVpn?: MgmtVpn) {
     pool4: config.sessionNetwork.ipv4,
     pool6: config.sessionNetwork.ipv6,
     mgmtNet: mgmtVpn?.mgmtNet ?? null,
+    mgmtNets: mgmtNets?.length ? mgmtNets : undefined,
+    mgmtInterfaces: mgmtInterfaces?.length ? mgmtInterfaces : undefined,
+    liveElements: liveElements(),
   });
   const result = await denoRunner(['nft', '-f', '-'], script);
   if (result.code !== 0) throw new Error(`host firewall not applied: ${result.stderr}`);
-  mgmtVpn?.markNftApplied(mgmtVpn.mgmtNet);
+  mgmtVpn?.markNftApplied(mgmtNets?.length ? mgmtNets.join(',') : null);
 }
 
 /** Leftovers of a previous controller (crash, kill): no worker or namespace survives it. */
@@ -74,13 +82,15 @@ async function main() {
     rest: pinnedRouterOsRest,
     log,
   });
-  const mgmtVpn = new MgmtVpn({
+  const mgmtVpn: MgmtVpn = new MgmtVpn({
     api,
     run: denoRunner,
     capture: denoCapture,
     keys: new FileKeyStore(),
     log,
     reconcile: reconciler,
+    // A hub that appears or goes needs its accept rule and masquerade exclusion before it is ready.
+    applyFirewall: () => applyHostFirewall(config, mgmtVpn),
   });
   await applyHostFirewall(config);
   const networks = new SessionNetworks(
@@ -90,6 +100,7 @@ async function main() {
     config.sessionNetwork.ipv6,
     mgmtVpn,
   );
+  liveElements = () => networks.liveElements();
   const hub = new ConnectorHub({
     gatewayKey: config.gatewayKey,
     api,

@@ -163,13 +163,24 @@ export interface HostFirewallInput {
   pool6?: string;
   /** Hub management range (`mgmt_vpn`); null/absent while no hub is configured. */
   mgmtNet?: string | null;
+  /** Ranges of every hub, in the same order as `mgmtInterfaces` (index i = hub i). */
+  mgmtNets?: string[];
+  mgmtInterfaces?: string[];
+  /**
+   * `add element` lines of the live sessions (`SessionNetworks.liveElements`). The rebuild deletes
+   * the table, and with it every set element; they go back in the same nft transaction.
+   */
+  liveElements?: string;
 }
 
 /** nft commands that replace the content of the hub range set (one atomic transaction). */
-export function renderMgmtNetNft(mgmtNet: string | null): string {
+export function renderMgmtNetNft(mgmtNet: string | string[] | null): string {
   const lines = [`flush set inet ${HOST_TABLE} mgmtnet4`];
-  if (mgmtNet !== null) {
-    const cidr = parseCidr(mgmtNet);
+  let nets: string[] = [];
+  if (Array.isArray(mgmtNet)) nets = mgmtNet;
+  else if (mgmtNet !== null) nets = [mgmtNet];
+  for (const value of nets) {
+    const cidr = parseCidr(value);
     if (cidr?.family !== 4) throw new Error('Invalid management network');
     lines.push(`add element inet ${HOST_TABLE} mgmtnet4 { ${cidr.text} }`);
   }
@@ -211,6 +222,23 @@ export function renderMgmtSessionElement(
 export function renderHostNft(input: HostFirewallInput): string {
   const pool4 = parseCidr(input.pool4 ?? DEFAULT_POOL_IPV4)!;
   const pool6 = parseCidr(input.pool6 ?? DEFAULT_POOL_IPV6)!;
+  const interfaces = input.mgmtInterfaces ?? [MGMT_IF];
+  const quotedInterfaces = interfaces.map((name) => `"${name}"`);
+  const interfaceSet = interfaces.length === 1
+    ? quotedInterfaces[0]
+    : `{ ${quotedInterfaces.join(', ')} }`;
+  const masqueradeExclusion = ` oifname != ${interfaceSet}`;
+  const networks = input.mgmtNets ?? (input.mgmtNet ? [input.mgmtNet] : []);
+  // One accept rule per hub (its range out of its own interface) when the lists pair up.
+  const mgmtAcceptRules = interfaces.length > 1 && networks.length === interfaces.length
+    ? networks.map((network, index) =>
+      `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr ${network} oifname "${
+        interfaces[index]
+      }" accept`
+    )
+    : [
+      `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr @mgmtnet4 oifname ${interfaceSet} accept`,
+    ];
   const t = HOST_TABLE;
   return [
     'table inet ' + t + ' {}',
@@ -229,7 +257,7 @@ export function renderHostNft(input: HostFirewallInput): string {
     '  set sessions4 { type ifname . ipv4_addr . inet_service; }',
     '  set sessions6 { type ifname . ipv6_addr . inet_service; }',
     `  set mgmtnet4 { type ipv4_addr; flags interval; auto-merge;${
-      input.mgmtNet ? elements([parseCidr(input.mgmtNet)!], 4) : ''
+      elements(networks.map((value) => parseCidr(value)!), 4)
     } }`,
     '  set mgmtsessions4 { type ifname . ipv4_addr . inet_service; }',
     '  map mgmtsnat4 { type ifname : ipv4_addr; }',
@@ -251,8 +279,8 @@ export function renderHostNft(input: HostFirewallInput): string {
     '    iifname . ip6 daddr . tcp dport @sessions6 ip6 daddr @lab6 accept',
     // Management VPN: only a mgmt_vpn session, to the hub range, out of the VPN interface. Nothing
     // else may leave by that interface, whatever the other sets say.
-    `    iifname . ip daddr . tcp dport @mgmtsessions4 ip daddr @mgmtnet4 oifname "${MGMT_IF}" accept`,
-    `    oifname "${MGMT_IF}" drop`,
+    ...mgmtAcceptRules,
+    `    oifname ${interfaceSet} drop`,
     '    ip daddr @deny4 drop',
     '    ip6 daddr @deny6 drop',
     '    iifname . ip daddr . tcp dport @sessions4 accept',
@@ -262,12 +290,12 @@ export function renderHostNft(input: HostFirewallInput): string {
     '    type nat hook postrouting priority srcnat; policy accept;',
     // Per-session source address of the owner; never masqueraded (the hub forwards a tenant's
     // source only to that tenant's addresses).
-    `    oifname "${MGMT_IF}" snat ip to iifname map @mgmtsnat4`,
-    `    ip saddr ${pool4.text} oifname != "${HOST_IF_PREFIX}*" oifname != "${MGMT_IF}" masquerade`,
-    `    ip6 saddr ${pool6.text} oifname != "${HOST_IF_PREFIX}*" oifname != "${MGMT_IF}" masquerade`,
+    `    oifname ${interfaceSet} snat ip to iifname map @mgmtsnat4`,
+    `    ip saddr ${pool4.text} oifname != "${HOST_IF_PREFIX}*"${masqueradeExclusion} masquerade`,
+    `    ip6 saddr ${pool6.text} oifname != "${HOST_IF_PREFIX}*"${masqueradeExclusion} masquerade`,
     '  }',
     '}',
-    '',
+    input.liveElements ?? '',
   ].join('\n');
 }
 
@@ -317,6 +345,11 @@ export interface MgmtGate {
 /** Allocates slots and applies/removes session networks with the privileged runner. */
 export class SessionNetworks {
   #used = new Set<number>();
+  /** Live sessions by slot: what a host table rebuild must put back. */
+  #live = new Map<
+    number,
+    { net: SessionNet; target: SessionTarget; mgmt: MgmtSessionTarget | null }
+  >();
   constructor(
     private readonly run: Runner,
     private readonly capacity: number,
@@ -339,6 +372,7 @@ export class SessionNetworks {
     if (index >= this.capacity) throw new Error('No free session slot');
     this.#used.add(index);
     const net = sessionNetwork(connectionUUID, index, this.pool4, this.pool6);
+    this.#live.set(index, { net, target, mgmt });
     try {
       for (const argv of renderNetnsSetup(net)) await this.#must(argv);
       await this.#must(
@@ -367,6 +401,16 @@ export class SessionNetworks {
     ).catch(() => {});
     for (const argv of renderNetnsTeardown(net)) await this.run(argv).catch(() => {});
     this.#used.delete(net.index);
+    this.#live.delete(net.index);
+  }
+
+  /** Host set elements of every live session (sessions4/6, mgmtsessions4, mgmtsnat4). */
+  liveElements(): string {
+    return [...this.#live.values()].map(({ net, target, mgmt }) =>
+      mgmt
+        ? renderMgmtSessionElement(net, target, mgmt, 'add')
+        : renderHostSessionElement(net, target, 'add')
+    ).join('');
   }
 
   async #must(argv: string[], stdin?: string) {

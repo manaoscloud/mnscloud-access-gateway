@@ -57,50 +57,110 @@ export function validEndpoint(value: unknown): boolean {
  * Validates the `GET /mgmt-vpn` answer. Null means "no hub" (`{ hub: null }`); anything malformed
  * throws, and the interface is then left as it is.
  */
-export function parseMgmtVpn(value: unknown): MgmtVpnDesired | null {
-  // deno-lint-ignore no-explicit-any
-  const v = value as Record<string, any> | null;
-  if (!v || typeof v !== 'object') throw new ContractError('Invalid management VPN');
-  if (v.hub === null || v.hub === undefined) return null;
-  const hub = v.hub;
-  if (typeof hub !== 'object' || !UUID.test(String(hub.uuid))) {
-    throw new ContractError('Invalid hub uuid');
-  }
-  if (!validEndpoint(hub.endpoint)) throw new ContractError('Invalid hub endpoint');
-  if (typeof hub.publicKey !== 'string' || !WG_KEY.test(hub.publicKey)) {
+function parseHub(value: unknown): MgmtVpnDesired['hub'] {
+  const hub = value;
+  if (!hub || typeof hub !== 'object') throw new ContractError('Invalid hub uuid');
+  const h = hub as Record<string, unknown>;
+  if (typeof h.uuid !== 'string' || !UUID.test(h.uuid)) throw new ContractError('Invalid hub uuid');
+  if (!validEndpoint(h.endpoint)) throw new ContractError('Invalid hub endpoint');
+  if (typeof h.publicKey !== 'string' || !WG_KEY.test(h.publicKey)) {
     throw new ContractError('Invalid hub public key');
   }
-  const mgmtNet = ipv4Cidr(hub.mgmtNet, 'mgmtNet');
-  const gatewayNet = ipv4Cidr(hub.gatewayNet, 'gatewayNet');
-  // A short prefix would capture the default route; the hub range is a private slice.
+  const mgmtNet = ipv4Cidr(h.mgmtNet, 'mgmtNet');
+  const gatewayNet = ipv4Cidr(h.gatewayNet, 'gatewayNet');
   if (mgmtNet.prefix < 8 || mgmtNet.prefix > 30) throw new ContractError('Invalid mgmtNet');
   if (
     gatewayNet.prefix < mgmtNet.prefix ||
     !cidrContains(mgmtNet, { family: 4, value: gatewayNet.base, text: '' })
   ) throw new ContractError('gatewayNet is outside mgmtNet');
-  const sources = v.sources ?? [];
-  if (!Array.isArray(sources) || sources.length > 4096) {
-    throw new ContractError('Invalid sources');
-  }
+  return {
+    uuid: h.uuid as string,
+    endpoint: h.endpoint as string,
+    publicKey: h.publicKey,
+    mgmtNet: mgmtNet.text,
+    gatewayNet: gatewayNet.text,
+  };
+}
+
+function parseSources(value: unknown, gatewayNet: string): string[] {
+  const sources = value ?? [];
+  if (!Array.isArray(sources) || sources.length > 4096) throw new ContractError('Invalid sources');
+  const range = parseCidr(gatewayNet)!;
   const seen = new Set<string>();
   for (const source of sources) {
     const address = parseAddress(source);
-    if (address?.family !== 4 || address.text !== source) {
-      throw new ContractError('Invalid source');
-    }
-    if (!cidrContains(gatewayNet, address)) throw new ContractError('source is outside gatewayNet');
+    if (address?.family !== 4 || address.text !== source) throw new ContractError('Invalid source');
+    if (!cidrContains(range, address)) throw new ContractError('source is outside gatewayNet');
     seen.add(address.text);
   }
-  return {
-    hub: {
-      uuid: hub.uuid,
-      endpoint: hub.endpoint,
-      publicKey: hub.publicKey,
-      mgmtNet: mgmtNet.text,
-      gatewayNet: gatewayNet.text,
-    },
-    sources: [...seen].sort((a, b) => a.localeCompare(b)),
-  };
+  return [...seen].sort((a, b) => a.localeCompare(b));
+}
+
+function sameNetwork(a: Cidr, b: Cidr): boolean {
+  return cidrContains(a, { family: 4, value: b.base, text: '' }) ||
+    cidrContains(b, { family: 4, value: a.base, text: '' });
+}
+
+function checkHubsDistinct(hubs: Array<{ hub: MgmtVpnDesired['hub'] }>) {
+  const seen = new Set<string>();
+  for (const [index, item] of hubs.entries()) {
+    if (seen.has(item.hub.uuid)) throw new ContractError('Duplicate hub uuid');
+    seen.add(item.hub.uuid);
+    const range = parseCidr(item.hub.mgmtNet)!;
+    for (const other of hubs.slice(index + 1)) {
+      if (sameNetwork(range, parseCidr(other.hub.mgmtNet)!)) {
+        throw new ContractError('Hub management ranges overlap');
+      }
+    }
+  }
+}
+
+/** Validates both the current single-hub response and the V2 multi-hub response. */
+export function parseMgmtVpn(value: unknown): MgmtVpnDesired | null {
+  // deno-lint-ignore no-explicit-any
+  const v = value as Record<string, any> | null;
+  if (!v || typeof v !== 'object') throw new ContractError('Invalid management VPN');
+  // An empty `hubs` falls back to the legacy `hub` (and to "no hub" when that is absent too).
+  const multi = Array.isArray(v.hubs) && v.hubs.length > 0;
+  let rawHubs: unknown[] = [];
+  if (multi) rawHubs = v.hubs;
+  else if (v.hub) rawHubs = [{ hub: v.hub, sources: v.sources }];
+  if (!rawHubs.length) return null;
+  const hubs = rawHubs.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object') throw new ContractError('Invalid management VPN hub');
+    const item = entry as Record<string, unknown>;
+    const hub = parseHub(item.hub);
+    return { hub, sources: parseSources(item.sources, hub.gatewayNet) };
+  });
+  checkHubsDistinct(hubs);
+  const first = hubs[0];
+  return { hub: first.hub, sources: first.sources, hubs: multi ? hubs : undefined };
+}
+
+/** Every hub of the desired state (a legacy answer is one hub). */
+function hubsOf(desired: MgmtVpnDesired): Array<{ hub: MgmtVpnDesired['hub']; sources: string[] }> {
+  return desired.hubs ?? [{ hub: desired.hub, sources: desired.sources }];
+}
+
+/**
+ * Interface name of a slot: slot 0 keeps the legacy name (a running gateway is never renamed),
+ * the next ones append the number (`mnsagw-mgmt1`, 13 chars, under the 15 of IFNAMSIZ).
+ */
+export function mgmtInterface(slot: number): string {
+  return slot === 0 ? MGMT_IF : `${MGMT_IF}${slot}`;
+}
+
+/** Interface names this gateway has used for the management VPN (orphan cleanup scope). */
+const MGMT_LINK = /^mnsagw-mgmt\d*$/;
+
+/** `ip -o link show type wireguard` output to the names of the management links. */
+export function parseMgmtLinks(output: string): string[] {
+  const names: string[] = [];
+  for (const line of output.split('\n')) {
+    const match = /^\d+:\s+([^\s:@]+)/.exec(line);
+    if (match && MGMT_LINK.test(match[1])) names.push(match[1]);
+  }
+  return names;
 }
 
 /** What the host has now (read before applying; the diff is computed by the pure renderer). */
@@ -116,14 +176,15 @@ export function renderMgmtVpnApply(
   desired: MgmtVpnDesired,
   current: InterfaceState,
   keyFile = MGMT_KEY_FILE,
+  interfaceName = MGMT_IF,
 ): string[][] {
   const { hub } = desired;
   const commands: string[][] = [];
-  if (!current.exists) commands.push(['ip', 'link', 'add', MGMT_IF, 'type', 'wireguard']);
+  if (!current.exists) commands.push(['ip', 'link', 'add', interfaceName, 'type', 'wireguard']);
   commands.push([
     'wg',
     'set',
-    MGMT_IF,
+    interfaceName,
     'private-key',
     keyFile,
     'peer',
@@ -136,26 +197,26 @@ export function renderMgmtVpnApply(
     String(MGMT_KEEPALIVE),
   ]);
   for (const peer of current.peers) {
-    if (peer !== hub.publicKey) commands.push(['wg', 'set', MGMT_IF, 'peer', peer, 'remove']);
+    if (peer !== hub.publicKey) commands.push(['wg', 'set', interfaceName, 'peer', peer, 'remove']);
   }
-  commands.push(['ip', 'link', 'set', 'dev', MGMT_IF, 'mtu', String(MGMT_MTU)]);
+  commands.push(['ip', 'link', 'set', 'dev', interfaceName, 'mtu', String(MGMT_MTU)]);
   const wanted = new Set(desired.sources.map((s) => `${s}/32`));
   const have = new Set(current.addresses);
   for (const address of wanted) {
-    if (!have.has(address)) commands.push(['ip', 'addr', 'add', address, 'dev', MGMT_IF]);
+    if (!have.has(address)) commands.push(['ip', 'addr', 'add', address, 'dev', interfaceName]);
   }
   for (const address of have) {
-    if (!wanted.has(address)) commands.push(['ip', 'addr', 'del', address, 'dev', MGMT_IF]);
+    if (!wanted.has(address)) commands.push(['ip', 'addr', 'del', address, 'dev', interfaceName]);
   }
   commands.push(
-    ['ip', 'link', 'set', 'dev', MGMT_IF, 'up'],
-    ['ip', 'route', 'replace', hub.mgmtNet, 'dev', MGMT_IF],
+    ['ip', 'link', 'set', 'dev', interfaceName, 'up'],
+    ['ip', 'route', 'replace', hub.mgmtNet, 'dev', interfaceName],
   );
   return commands;
 }
 
-export function renderMgmtVpnRemove(): string[][] {
-  return [['ip', 'link', 'delete', 'dev', MGMT_IF]];
+export function renderMgmtVpnRemove(interfaceName = MGMT_IF): string[][] {
+  return [['ip', 'link', 'delete', 'dev', interfaceName]];
 }
 
 /** `ip -o -4 addr show` output to the `a.b.c.d/n` list. */
@@ -242,17 +303,31 @@ export interface MgmtVpnOptions {
   keys: KeyStore;
   log(message: string): void;
   reconcile?: MgmtVpnReconciler;
+  /**
+   * Re-renders and applies the whole host nft table with the current ranges and interfaces (it
+   * must end by calling `markNftApplied`). Without it only the range set is replaced.
+   */
+  applyFirewall?: () => Promise<void>;
 }
 
 /**
- * Keeps `mnsagw-mgmt` and the host nft range set in sync with the control plane. Failures never
- * throw out of the timer: they are logged (once per distinct message), `status.error` holds the
- * last one, and the next cycle retries. Sessions that need the VPN fail with `mgmt_vpn_unavailable`.
+ * Keeps one WireGuard interface per hub (`mnsagw-mgmt` for the first hub, `mnsagw-mgmt1`, ... for
+ * the next ones) and the host nft in sync with the control plane. An interface belongs to its hub
+ * UUID for as long as the hub is desired: it is never renamed or recreated because another hub
+ * came or went (live sessions keep running); after a restart the mapping is read back from the
+ * existing links (the hub public key on the peer). Failures never throw out of the timer: they
+ * are logged (once per distinct message), `status.error` holds the last one, and the next cycle
+ * retries. Sessions that need the VPN fail with `mgmt_vpn_unavailable`.
  */
 export class MgmtVpn implements MgmtGate {
-  /** Last applied desired state (null: no hub, interface absent). */
+  /** Last applied desired state (null: no hub, interfaces absent). */
   #applied: MgmtVpnDesired | null = null;
+  /** Hub UUID -> interface name, stable while the hub is desired. */
+  readonly #names = new Map<string, string>();
+  /** Hub ranges the host nft set holds, joined by comma (null: none). */
   #nftNet: string | null = null;
+  /** Interface/range pairs the host nft was last rendered with. */
+  #firewallSignature = '';
   #reportedKey: string | null = null;
   #chain: Promise<unknown> = Promise.resolve();
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -262,12 +337,33 @@ export class MgmtVpn implements MgmtGate {
 
   constructor(private readonly options: MgmtVpnOptions) {}
 
-  /** Range for `renderHostNft` after the host table is rebuilt (keeps the set in step). */
+  /** Range of the first hub. */
   get mgmtNet(): string | null {
     return this.#applied?.hub.mgmtNet ?? null;
   }
 
-  /** The host table was (re)built with `mgmtNet`: the nft set is in step with it. */
+  /** Ranges of every applied hub, in the order of `interfaceNames`. */
+  get mgmtNets(): string[] {
+    return this.#applied ? hubsOf(this.#applied).map((item) => item.hub.mgmtNet) : [];
+  }
+
+  /** Interfaces of every applied hub, in the order of `mgmtNets`. */
+  get interfaceNames(): string[] {
+    return this.#applied
+      ? hubsOf(this.#applied).map((item) => this.#names.get(item.hub.uuid)!)
+      : [];
+  }
+
+  /** Interface of an applied hub; an unknown hub is unavailable (never a guess). */
+  interfaceFor(hubUUID: string): string {
+    const name = this.#applied && hubsOf(this.#applied).some((item) => item.hub.uuid === hubUUID)
+      ? this.#names.get(hubUUID)
+      : undefined;
+    if (!name) throw new MgmtVpnUnavailable();
+    return name;
+  }
+
+  /** The host table was (re)built with these ranges (comma-joined; null: none). */
   markNftApplied(mgmtNet: string | null) {
     this.#nftNet = mgmtNet;
   }
@@ -285,12 +381,13 @@ export class MgmtVpn implements MgmtGate {
   /** One synchronisation (serialised); resolves to false when it failed (error in `error`). */
   sync(): Promise<boolean> {
     const next = this.#chain.then(() => this.#sync());
-    this.#chain = next.catch(() => {});
+    // `#sync` never rejects (it returns false); this only keeps the chain alive.
+    this.#chain = next.catch((error) => this.options.log(`management VPN chain: ${error}`));
     return next;
   }
 
   async require(hubUUID: string, destination: string, source: string): Promise<void> {
-    if (!this.#ready(hubUUID, source)) await this.sync();
+    if (this.#unavailable(hubUUID, destination, source)) await this.sync();
     const reason = this.#unavailable(hubUUID, destination, source);
     if (reason) {
       this.options.log(`management VPN not usable: ${reason}`);
@@ -298,21 +395,24 @@ export class MgmtVpn implements MgmtGate {
     }
   }
 
-  #ready(hubUUID: string, source: string) {
-    const applied = this.#applied;
-    return !!applied && applied.hub.uuid === hubUUID && applied.sources.includes(source);
+  #unavailable(hubUUID: string, destination: string, source: string): string | null {
+    const item = this.#applied
+      ? hubsOf(this.#applied).find((entry) => entry.hub.uuid === hubUUID)
+      : undefined;
+    if (!this.#applied) return 'no hub configured';
+    if (!item) return 'hub differs from the assignment';
+    const address = parseAddress(destination);
+    const range = parseCidr(item.hub.mgmtNet);
+    if (!address || !range || !cidrContains(range, address)) return 'destination outside mgmtNet';
+    if (!item.sources.includes(source)) return 'source is not on the interface';
+    if (this.#nftNet !== this.#netKey()) return 'host firewall range not applied';
+    return null;
   }
 
-  #unavailable(hubUUID: string, destination: string, source: string): string | null {
-    const applied = this.#applied;
-    if (!applied) return 'no hub configured';
-    if (applied.hub.uuid !== hubUUID) return 'hub differs from the assignment';
-    const address = parseAddress(destination);
-    const range = parseCidr(applied.hub.mgmtNet);
-    if (!address || !range || !cidrContains(range, address)) return 'destination outside mgmtNet';
-    if (!applied.sources.includes(source)) return 'source is not on the interface';
-    if (this.#nftNet !== applied.hub.mgmtNet) return 'host firewall range not applied';
-    return null;
+  /** Exact ranges the host nft must hold now. */
+  #netKey(): string | null {
+    const nets = this.mgmtNets;
+    return nets.length ? nets.join(',') : null;
   }
 
   async #must(argv: string[], stdin?: string) {
@@ -344,51 +444,136 @@ export class MgmtVpn implements MgmtGate {
     return pub;
   }
 
-  async #read(): Promise<InterfaceState> {
-    const link = await this.options.capture(['ip', 'link', 'show', 'dev', MGMT_IF]);
+  async #read(interfaceName: string): Promise<InterfaceState> {
+    const link = await this.options.capture(['ip', 'link', 'show', 'dev', interfaceName]);
     if (link.code !== 0) {
       return { exists: false, addresses: [], peers: [] };
     }
     const addresses = parseAddresses(
-      await this.#capture(['ip', '-o', '-4', 'addr', 'show', 'dev', MGMT_IF]),
+      await this.#capture(['ip', '-o', '-4', 'addr', 'show', 'dev', interfaceName]),
     );
-    const peers = parsePeers(await this.#capture(['wg', 'show', MGMT_IF, 'peers']));
+    const peers = parsePeers(await this.#capture(['wg', 'show', interfaceName, 'peers']));
     return { exists: true, addresses, peers };
   }
 
-  async #setNft(mgmtNet: string | null) {
-    if (this.#nftNet === mgmtNet) return;
-    await this.#must(['nft', '-f', '-'], renderMgmtNetNft(mgmtNet));
-    this.#nftNet = mgmtNet;
+  /** WireGuard links of the management VPN that exist on the host now. */
+  async #links(): Promise<string[]> {
+    return parseMgmtLinks(await this.#capture(['ip', '-o', 'link', 'show', 'type', 'wireguard']));
   }
 
-  /** No hub: close the firewall range first, then remove the interface. */
+  async #setNft(key: string | null) {
+    if (this.#nftNet === key) return;
+    await this.#must(['nft', '-f', '-'], renderMgmtNetNft(key === null ? null : key.split(',')));
+    this.#nftNet = key;
+  }
+
+  /**
+   * Re-renders the host firewall when the set of interfaces/ranges changed (or the set does not
+   * hold the exact ranges), so a hub is never ready before its accept rule and masquerade
+   * exclusion exist.
+   */
+  async #syncFirewall() {
+    const key = this.#netKey();
+    if (!this.options.applyFirewall) {
+      await this.#setNft(key);
+      return;
+    }
+    const signature = this.interfaceNames.map((name, i) => `${name}=${this.mgmtNets[i]}`).join(',');
+    if (signature === this.#firewallSignature && this.#nftNet === key) return;
+    await this.options.applyFirewall();
+    if (this.#nftNet !== key) throw new Error('host firewall not applied for the management VPN');
+    this.#firewallSignature = signature;
+  }
+
+  /** Gives each desired hub its interface name: kept, re-mapped from the host, or the next free. */
+  async #assignNames(hubs: MgmtVpnDesired['hub'][], links: string[]) {
+    const wanted = new Set(hubs.map((hub) => hub.uuid));
+    this.#names.forEach((_name, uuid) => {
+      if (!wanted.has(uuid)) this.#names.delete(uuid);
+    });
+    const taken = new Set(this.#names.values());
+    const pending = hubs.filter((hub) => !this.#names.has(hub.uuid));
+    for (const link of links) {
+      if (!pending.length) break;
+      if (taken.has(link)) continue;
+      // deno-lint-ignore no-await-in-loop
+      const peers = await this.#peersOf(link); // NOSONAR: few links, sequential reads
+      const index = pending.findIndex((hub) => peers.includes(hub.publicKey));
+      if (index < 0) continue;
+      this.#names.set(pending[index].uuid, link);
+      taken.add(link);
+      pending.splice(index, 1);
+    }
+    let slot = 0;
+    for (const hub of pending) {
+      while (taken.has(mgmtInterface(slot)) || links.includes(mgmtInterface(slot))) slot++;
+      this.#names.set(hub.uuid, mgmtInterface(slot));
+      taken.add(mgmtInterface(slot));
+    }
+  }
+
+  async #peersOf(link: string): Promise<string[]> {
+    const result = await this.options.capture(['wg', 'show', link, 'peers']);
+    return result.code === 0 ? parsePeers(result.stdout) : [];
+  }
+
+  /** Removes the management links no desired hub owns (never a desired one). */
+  async #removeOrphans() {
+    const keep = new Set(this.#names.values());
+    for (const link of await this.#links()) {
+      // deno-lint-ignore no-await-in-loop
+      if (!keep.has(link)) await this.#runAll(renderMgmtVpnRemove(link)); // NOSONAR: ordered
+    }
+  }
+
+  /** No hub: close the firewall range first, then remove every management interface. */
   async #down() {
-    await this.#setNft(null);
-    const state = await this.#read();
-    if (state.exists) await this.#runAll(renderMgmtVpnRemove());
     this.#applied = null;
+    this.#names.clear();
+    await this.#syncFirewall();
+    await this.#removeOrphans();
   }
 
   async #up(desired: MgmtVpnDesired) {
-    const state = await this.#read();
-    await this.#runAll(renderMgmtVpnApply(desired, state, this.options.keys.path));
-    const old = this.#applied?.hub.mgmtNet;
-    if (old && old !== desired.hub.mgmtNet) {
-      await this.options.run(['ip', 'route', 'del', old, 'dev', MGMT_IF]).catch(() => {});
+    const hubs = hubsOf(desired);
+    const previous = this.#applied ? hubsOf(this.#applied) : [];
+    await this.#assignNames(hubs.map((item) => item.hub), await this.#links());
+    for (const item of hubs) {
+      const old = previous.find((entry) => entry.hub.uuid === item.hub.uuid)?.hub;
+      // deno-lint-ignore no-await-in-loop
+      await this.#applyHub(item, this.#names.get(item.hub.uuid)!, old); // NOSONAR: ordered
     }
     this.#applied = desired;
-    await this.#setNft(desired.hub.mgmtNet);
-    if (this.options.reconcile && !this.#reconcileRunning) {
-      this.#reconcileRunning = true;
-      void this.options.reconcile.sync().catch((error) => {
-        this.options.log(
-          `management VPN reconcile failed: ${(error as Error).message.slice(0, 200)}`,
-        );
-      }).finally(() => {
-        this.#reconcileRunning = false;
-      });
+    await this.#syncFirewall();
+    await this.#removeOrphans();
+    this.#startReconcile();
+  }
+
+  /** Brings one hub's interface to the desired state without touching any other. */
+  async #applyHub(
+    item: { hub: MgmtVpnDesired['hub']; sources: string[] },
+    name: string,
+    old: MgmtVpnDesired['hub'] | undefined,
+  ) {
+    await this.#runAll(
+      renderMgmtVpnApply(item, await this.#read(name), this.options.keys.path, name),
+    );
+    // The route of a range the hub left behind; a failure only means it was already gone.
+    if (old && old.mgmtNet !== item.hub.mgmtNet) {
+      await this.options.run(['ip', 'route', 'del', old.mgmtNet, 'dev', name]);
     }
+  }
+
+  #startReconcile() {
+    if (!this.options.reconcile || this.#reconcileRunning) return;
+    this.#reconcileRunning = true;
+    void this.options.reconcile.sync().catch((error) => {
+      this.options.log(
+        `management VPN reconcile failed: ${(error as Error).message.slice(0, 200)}`,
+      );
+    }).finally(() => {
+      this.#reconcileRunning = false;
+    });
   }
 
   /** Runs the commands in order: each one depends on the previous (interface, then keys, ...). */
