@@ -256,3 +256,74 @@ Deno.test('management VPN state is read per hub with its credential; one failing
   assertEquals(credentialFor, ids);
   assertEquals(states.map((s) => s.hubUuid), [ids[1]]);
 });
+
+Deno.test('management VPN state reports every target down when RouterOS is unreachable', async () => {
+  const target: ReconcileStateTarget = {
+    addressUuid: '77777777-7777-4777-8777-777777777777',
+    address: '192.0.2.77',
+    protocol: 'wireguard',
+    publicKey: 'B'.repeat(43) + '=',
+    peerName: null,
+    sshPort: 22,
+  };
+  const sstp = {
+    ...target,
+    addressUuid: '88888888-8888-4888-8888-888888888888',
+    protocol: 'sstp' as const,
+    publicKey: null,
+    peerName: 'offline-device',
+  };
+  const hub = {
+    uuid: '99999999-9999-4999-8999-999999999999',
+    mode: 'report' as const,
+    apiAddress: '192.0.2.1',
+    apiTlsSha256: 'a'.repeat(64),
+    desired: { gatewayNet: GATEWAY_NET },
+    desiredDigest: 'b'.repeat(64),
+    stateTargets: [target, sstp],
+  } satisfies ReconcileHub & { stateTargets: ReconcileStateTarget[] };
+  const reports: Record<string, unknown>[] = [];
+  const reconciler = new MgmtVpnReconciler({
+    api: {
+      mgmtVpnReconcile: () => Promise.resolve({ hub }),
+      mgmtVpnReconcileCredential: () => Promise.resolve({ wrapToken: 'wrap' }),
+      mgmtVpnReconcilePeerSecret: () => Promise.resolve({ wrapToken: 'peer' }),
+      mgmtVpnReconcileReport: () => Promise.resolve(),
+      mgmtVpnReconcileState: (body) => {
+        reports.push(body);
+        return Promise.resolve();
+      },
+    },
+    unwrap: () => Promise.resolve({ username: 'mns-platform', password: 'unused' }),
+    rest: () =>
+      Promise.resolve({
+        ...noWrites,
+        list: () => Promise.reject(new Error('connection refused')),
+      }),
+    log: () => {},
+  });
+  await reconciler.stateSync();
+  assertEquals(reports.length, 1);
+  assertEquals(reports[0].peers, [
+    {
+      addressUuid: target.addressUuid,
+      lastHandshakeAt: null,
+      active: null,
+      rxBytes: null,
+      txBytes: null,
+      endpoint: null,
+      sshState: null,
+      sshError: null,
+    },
+    {
+      addressUuid: sstp.addressUuid,
+      lastHandshakeAt: null,
+      active: false,
+      rxBytes: null,
+      txBytes: null,
+      endpoint: null,
+      sshState: null,
+      sshError: null,
+    },
+  ]);
+});
