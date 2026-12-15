@@ -815,6 +815,19 @@ function observeTarget(
   };
 }
 
+function noTunnelState(target: ReconcileStateTarget) {
+  return {
+    addressUuid: target.addressUuid,
+    lastHandshakeAt: null,
+    active: target.protocol === 'sstp' ? false : null,
+    rxBytes: null,
+    txBytes: null,
+    endpoint: null,
+    sshState: null,
+    sshError: null,
+  };
+}
+
 async function configuredHubIds(api: ReconcileApi): Promise<string[] | null> {
   if (!api.mgmtVpn) return null;
   const raw = await api.mgmtVpn();
@@ -896,9 +909,31 @@ export class MgmtVpnReconciler {
     const hub = (raw as { hub?: ReconcileHub & { stateTargets?: ReconcileStateTarget[] } } | null)
       ?.hub;
     if (!hub || hub.mode === 'off' || !Array.isArray(hub.stateTargets)) return;
+    const now = (this.options.now ?? (() => new Date()))();
+    const reportNoTunnel = async () => {
+      try {
+        await api.mgmtVpnReconcileState!({
+          hubUuid: hub.uuid,
+          observedAt: now.toISOString(),
+          peers: hub.stateTargets!.map(noTunnelState),
+        });
+      } catch (e) {
+        this.options.log(
+          `management VPN state report failed: ${(e as Error).message.slice(0, 200)}`,
+        );
+      }
+    };
     let rest: RestClient;
+    let issued: { wrapToken: string; username?: string | null };
     try {
-      const issued = await this.options.api.mgmtVpnReconcileCredential(hub.uuid);
+      issued = await this.options.api.mgmtVpnReconcileCredential(hub.uuid);
+    } catch (e) {
+      this.options.log(
+        `management VPN state credential failed: ${(e as Error).message.slice(0, 200)}`,
+      );
+      return;
+    }
+    try {
       const unwrapped = await this.options.unwrap(issued.wrapToken);
       const credential = {
         ...unwrapped,
@@ -908,21 +943,17 @@ export class MgmtVpnReconciler {
       rest = await this.options.rest(hub, credential);
     } catch (e) {
       this.options.log(`management VPN state read failed: ${(e as Error).message.slice(0, 200)}`);
+      await reportNoTunnel();
       return;
     }
-    const now = (this.options.now ?? (() => new Date()))();
     let wireguard: Array<Record<string, unknown>>;
     let active: Array<Record<string, unknown>>;
     try {
       wireguard = await rest.list('/interface/wireguard/peers');
-      active = await rest.list('/ppp/active').catch((e) => {
-        this.options.log(
-          `management VPN PPP state read failed: ${(e as Error).message.slice(0, 200)}`,
-        );
-        return [];
-      });
+      active = await rest.list('/ppp/active');
     } catch (e) {
       this.options.log(`management VPN state read failed: ${(e as Error).message.slice(0, 200)}`);
+      await reportNoTunnel();
       return;
     }
     const targets = hub.stateTargets;

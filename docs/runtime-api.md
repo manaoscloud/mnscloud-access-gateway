@@ -198,6 +198,10 @@ For SSTP, `active` is boolean and `lastHandshakeAt` is the observation time whil
 WireGuard target uses the RouterOS handshake age and endpoint fields. The controller probes an
 up target's SSH port without credentials, accepts only a banner beginning with `SSH-`, limits
 probes to eight in parallel, and reports `timeout`, `refused`, or `no-banner` on failure.
+If either RouterOS state resource cannot be read, the controller still sends one report for every
+`stateTargets` entry with no-tunnel values (`lastHandshakeAt`, byte counters, endpoint and
+`sshState` null; SSTP `active` false). This lets the platform mark the targets down while the hub
+is unreachable. A missing hub configuration or `off` mode does not produce a state report.
 
 ## 3. `GET /assignments?cursor=<opaque>&wait=<seconds>&free=<slots>`
 
