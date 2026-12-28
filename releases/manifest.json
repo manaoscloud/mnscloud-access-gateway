@@ -3,9 +3,9 @@
   "repository": "manaoscloud/mnscloud-access-gateway",
   "channels": {
     "stable": {
-      "version": "0.1.0",
-      "ref": "v0.1.0",
-      "releasedAt": null,
+      "version": "0.1.29",
+      "ref": "v0.1.29",
+      "releasedAt": "2026-12-28T22:56:53Z",
       "minimumVersion": "0.1.0"
     }
   }
