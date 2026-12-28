@@ -10,7 +10,7 @@ import { Session } from '../src/controller/session.ts';
 import type { RuntimeEvent, SessionApi } from '../src/controller/session.ts';
 import { DirectLauncher, type WorkerLauncher } from '../src/controller/worker_launcher.ts';
 import { type ExecPayload, type ExecResult, execSha256 } from '../src/shared/exec.ts';
-import { fitResult, planExec } from '../src/worker/exec.ts';
+import { commandTimeoutMs, fitResult, planExec } from '../src/worker/exec.ts';
 import { deadlineExceeded } from '../src/worker/exec_policy.ts';
 import { loadRules } from '../src/worker/rules.ts';
 import { Redactor } from '../src/worker/redaction.ts';
@@ -897,12 +897,15 @@ Deno.test('exec policy RC1: bounded RouterOS diagnostics and secret rewrites', (
     '/tool torch interface=ether1 duration=5 interval=1',
     '/tool torch interface=ether1 duration=5 duration=999',
     '/tool torch interface=ether1 interface=ether2 duration=5',
+    '/tool torch interface=ether1 freeze-frame-interval=1 freeze-frame-interval=2 duration=5',
     '/tool profile',
     '/tool profile duration=11',
     '/tool profile duration=5 duration=10',
     '/tool profile duration=5 file=x',
+    '/tool profile freeze-frame-interval=1 freeze-frame-interval=2 duration=5',
     '/interface monitor-traffic ether1 once once',
     '/interface monitor-traffic ether1 duration=5 duration=30',
+    '/interface monitor-traffic ether1 freeze-frame-interval=1 freeze-frame-interval=2',
     '/interface monitor-traffic ether1; /system reboot',
     '/interface monitor-traffic ether[1] duration=5',
     '/tool torch interface=ether$1 duration=5',
@@ -946,6 +949,30 @@ Deno.test('exec policy RC1: bounded RouterOS diagnostics and secret rewrites', (
     'n3',
   );
   assertEquals(alreadySafe.items[0].rewrittenFrom, undefined);
+});
+
+Deno.test('exec policy RC1: bounded-read timeout and secret export/get remain blocked', () => {
+  assertEquals(commandTimeoutMs('/interface monitor-traffic ether1 once'), 20000);
+  assertEquals(commandTimeoutMs('/interface monitor-traffic ether1 duration=25'), 35000);
+  assertEquals(commandTimeoutMs('/tool torch interface=ether1 duration=35s'), 45000);
+  assertEquals(commandTimeoutMs('/tool torch interface=ether1 duration=40'), 45000);
+  assertEquals(commandTimeoutMs('/tool profile duration=40'), 45000);
+
+  const rules = loadRules('routeros');
+  for (
+    const command of [
+      '/interface monitor-traffic ether1 duration=31',
+      '/tool torch interface=ether1 duration=16',
+      '/tool profile duration=11',
+      '/ppp secret export',
+      '/ppp secret get 0 password',
+      '/ip hotspot user export',
+    ]
+  ) {
+    const plan = planExec(payloadOf(ASSIGNMENT.connectionUUID, { steps: [command] }), rules, 'n3');
+    assertEquals(plan.blocked, true, command);
+    assertEquals(plan.items[0].rewrittenFrom, undefined, command);
+  }
 });
 
 Deno.test('exec contract H1c/H3/M2: other dialect, control chars, help and time budget', () => {

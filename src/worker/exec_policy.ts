@@ -27,6 +27,16 @@ function hasRepeatedParameter(tokens: string[], names: readonly string[]): boole
   return [...counts.values()].some((count) => count > 1);
 }
 
+function hasRepeatedKeyValueParameter(tokens: string[]): boolean {
+  const counts = new Map<string, number>();
+  for (const token of tokens) {
+    const match = /^([A-Za-z0-9_.-]+)=/.exec(token);
+    if (!match) continue;
+    counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+  }
+  return [...counts.values()].some((count) => count > 1);
+}
+
 /** A bounded RouterOS diagnostic command and its maximum duration, if it declares one. */
 export function rosCommandDuration(command: string): number | null {
   const text = normalize(command);
@@ -44,6 +54,7 @@ function boundedDiagnosticProblem(text: string): string | null {
       !tokens.length || !tokens.every((token) =>
         token === 'once' || /^duration=\S+$/.test(token)
       ) || hasRepeatedParameter(tokens, ['once', 'duration']) ||
+      hasRepeatedKeyValueParameter(tokens) ||
       !tokens.some((token) => token === 'once' || token.startsWith('duration='))
     ) {
       return 'monitor-traffic without once/duration (use once or duration≤30s)';
@@ -65,6 +76,7 @@ function boundedDiagnosticProblem(text: string): string | null {
       !tokens.some((token) => /^interface=[A-Za-z0-9._:/-]+$/.test(token)) ||
       !tokens.some((token) => /^duration=\S+$/.test(token)) ||
       hasRepeatedParameter(tokens, ['interface', 'duration']) ||
+      hasRepeatedKeyValueParameter(tokens) ||
       !tokens.every((token) =>
         /^interface=[A-Za-z0-9._:/-]+$/.test(token) || /^duration=\S+$/.test(token)
       )
@@ -87,6 +99,7 @@ function boundedDiagnosticProblem(text: string): string | null {
     const duration = durationOf(text);
     if (
       !durationMatch || tokens.length !== 1 || hasRepeatedParameter(tokens, ['duration']) ||
+      hasRepeatedKeyValueParameter(tokens) ||
       !ROS_DURATION.test(durationMatch[1]) ||
       duration === null || duration > 10
     ) {
