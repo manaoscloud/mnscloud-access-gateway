@@ -637,6 +637,11 @@ request `blocked`: nothing connects, no credential is pulled.
   policy, stricter than the console because no human reviews the line:
   RouterOS needs an absolute path ending in a full read verb (`print`, `export` without `file=`,
   `monitor` with `once` or `duration=`, `get`, `ping` with `count=`, `traceroute`) or a plain
+  `interface monitor-traffic` bounded by `once`/`duration≤30s`, `tool torch` with `interface=`
+  and `duration≤15s`, or `tool profile` with `duration≤10s`; durations accept `N` or `Ns`.
+  A duration-bearing step uses `max(20s, duration+10s)`, capped at 45s. PPP secret, hotspot
+  user and user-manager `print` reads are rewritten to a safe explicit `proplist`, reclassified
+  as `ros-secret-lists-safe`, and the result records the original command in `rewrittenFrom`.
   `:put`/`:len`-style read; navigation (and abbreviations that classify as navigation), `[`, `;`,
   `{`, `}`, `$`, `follow` and `interval=` are refused. Linux/Proxmox refuse glob and expansion
   characters (`*?[]{}~`), `cd`, secret paths (shadow, gshadow, `id_*`, `ssh_host_*_key`, `*.key`,
@@ -722,7 +727,9 @@ Sent once per exec connection by the controller (Agent identity, like `/events`)
       "exitCode": 0,
       "output": "<redacted, <= 64 KiB>",
       "truncated": false,
-      "ms": 120
+      "ms": 120,
+      "hint": "optional refusal explanation, <= 300 characters",
+      "rewrittenFrom": "optional original command when command was rewritten"
     }
   ],
   "rollback": {

@@ -30,6 +30,7 @@ import {
   deadlineExceeded,
   disarmsRollback,
   readProblem,
+  rosCommandDuration,
 } from './exec_policy.ts';
 import { observedChange } from './junos/change.ts';
 import { decide } from './policy.ts';
@@ -57,6 +58,14 @@ const TIMER_MARGIN_MS = 15000;
 const SETTLE_BUDGET_MS = 10 * 60 * 1000;
 const STEP_TIMEOUT_MS = 30000;
 const EXPORT_TIMEOUT_MS = 60000;
+const MAX_DIAGNOSTIC_TIMEOUT_MS = 45000;
+
+export function commandTimeoutMs(command: string): number {
+  const duration = rosCommandDuration(command);
+  return duration === null
+    ? COMMAND_TIMEOUT_MS
+    : Math.min(MAX_DIAGNOSTIC_TIMEOUT_MS, Math.max(COMMAND_TIMEOUT_MS, duration * 1000 + 10000));
+}
 
 const IOS_LOCK_REQUIRED = new Set([
   'Owner PID',
@@ -230,6 +239,37 @@ export interface PlannedCommand {
   rule: string | null;
   unknown: boolean;
   verdict: 'allowed' | 'blocked';
+  hint?: string;
+  rewrittenFrom?: string;
+}
+
+function rewriteSecretRead(command: string): string | null {
+  const match =
+    /^(\/ppp secret|\/ip hotspot user|\/user-manager user) print(?!.*\bproplist=)(?: (where .*))?$/
+      .exec(
+        command.trim().replace(/\s+/g, ' '),
+      );
+  if (!match) return null;
+  const fields = match[1] === '/ppp secret'
+    ? 'name,service,profile,local-address,remote-address,caller-id,disabled,comment,last-logged-out'
+    : match[1] === '/ip hotspot user'
+    ? 'name,server,profile,mac-address,address,disabled,comment'
+    : 'name,group,shared-users,disabled,comment';
+  return `${match[1]} print proplist=${fields}${match[2] ? ` ${match[2]}` : ''}`;
+}
+
+function policyHint(
+  problem: string | null,
+  classifierHint?: string,
+): string | undefined {
+  if (classifierHint) return classifierHint.slice(0, 300);
+  if (!problem) return undefined;
+  if (problem.includes('monitor-traffic')) {
+    return 'Use /interface monitor-traffic <alvo> once or duration=N (N≤30s).';
+  }
+  if (problem.includes('torch')) return 'Use /tool torch interface=<alvo> duration=N (N≤15s).';
+  if (problem.includes('profile')) return 'Use /tool profile duration=N (N≤10s).';
+  return problem.slice(0, 300);
 }
 
 /**
@@ -253,15 +293,33 @@ export function planExec(
   ) => {
     // Commands that run one per exec channel always start at the root menu; a shell keeps it.
     const kept = shared ? new Classifier(rules) : null;
-    for (const command of list) {
+    for (const original of list) {
       const classifier = kept ?? new Classifier(rules);
+      let command = original;
+      let rewrittenFrom: string | undefined;
+      if (mode === 'read' && rules.dialect === 'routeros') {
+        const rewritten = rewriteSecretRead(original);
+        if (rewritten) {
+          command = rewritten;
+          rewrittenFrom = original;
+        }
+      }
       const c = classifier.classify(command);
       classifier.commit(c);
       let allowed: boolean;
       let rule = c.rule;
+      let hint = c.hint;
       if (mode === 'read') {
         allowed = c.class === 'read' && !c.unknown &&
           readProblem(rules.dialect, command, c.rule) === null;
+        if (
+          rewrittenFrom && (c.class !== 'read' || c.unknown || c.rule !== 'ros-secret-lists-safe')
+        ) {
+          allowed = false;
+          rule = c.rule ?? 'ros-secret-lists';
+          hint = 'The secret-list rewrite was not classified as a safe read; nothing was executed.';
+        }
+        if (!allowed) hint = policyHint(readProblem(rules.dialect, command, c.rule), hint);
       } else if (c.class === 'destructive' || c.class === 'secret_read' || c.unknown) {
         allowed = false;
       } else if (disarmsRollback(rules.dialect, command, c.rule)) {
@@ -286,6 +344,8 @@ export function planExec(
         rule,
         unknown: c.unknown,
         verdict: allowed ? 'allowed' : 'blocked',
+        ...(hint ? { hint: hint.slice(0, 300) } : {}),
+        ...(rewrittenFrom ? { rewrittenFrom } : {}),
       });
     }
   };
@@ -633,6 +693,8 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
   const planned = planExec(exec, rules, level);
   const planOf = (phase: ExecPhase, command: string) =>
     planned.items.find((i) => i.phase === phase && i.command === command);
+  const commandsFor = (phase: ExecPhase) =>
+    planned.items.filter((i) => i.phase === phase).map((i) => i.command);
 
   const record = (
     phase: ExecPhase,
@@ -655,6 +717,8 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
       output,
       truncated,
       ms,
+      ...(plan?.hint ? { hint: plan.hint } : {}),
+      ...(plan?.rewrittenFrom ? { rewrittenFrom: plan.rewrittenFrom } : {}),
     });
   };
   const sendResult = () => h.send({ t: 'exec_result', result: fitResult(result) });
@@ -677,6 +741,8 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         output: '',
         truncated: false,
         ms: 0,
+        ...(item.hint ? { hint: item.hint } : {}),
+        ...(item.rewrittenFrom ? { rewrittenFrom: item.rewrittenFrom } : {}),
       });
     }
     const count = planned.items.filter((i) => i.verdict === 'blocked').length;
@@ -989,7 +1055,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
     if (signal?.aborted) return false;
     const verifyCommands = exec.provision
       ? [dialect === 'vrp' ? 'display version' : '/system identity print']
-      : exec.verify;
+      : commandsFor('verify');
     let ok = false;
     const before = clients.length;
     let connection: { end(): void; destroy(): void } | null = null;
@@ -1010,7 +1076,13 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         if (!(await shell.waitPrompt(PROMPT_TIMEOUT_MS))) return false;
         await runInShell(shell, 'screen-length 0 temporary', COMMAND_TIMEOUT_MS, null);
         for (const command of verifyCommands) {
-          const { run, output } = await runShell(shell, 'verify', command, COMMAND_TIMEOUT_MS, 'N');
+          const { run, output } = await runShell(
+            shell,
+            'verify',
+            command,
+            commandTimeoutMs(command),
+            'N',
+          );
           if (run.timedOut || run.unexpectedConfirm || VRP_ERROR.test(output)) {
             return false;
           }
@@ -1025,7 +1097,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
             shell,
             'verify',
             command,
-            COMMAND_TIMEOUT_MS,
+            commandTimeoutMs(command),
             'N',
             command,
             profile,
@@ -1037,7 +1109,13 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         return true;
       }
       for (const command of verifyCommands) {
-        const r = await runChannel(client, 'verify', command, verifyWire(command));
+        const r = await runChannel(
+          client,
+          'verify',
+          command,
+          verifyWire(command),
+          commandTimeoutMs(command),
+        );
         // RouterOS gives no exit status over exec; Linux must exit 0.
         if (dialect === 'routeros' ? r.exitCode !== null && r.exitCode !== 0 : r.exitCode !== 0) {
           return false;
@@ -1228,7 +1306,9 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
   const readExecChannel = async () => {
     const conn = await connectFirst('');
     const client = raw(conn);
-    for (const command of exec.steps) await runChannel(client, 'step', command);
+    for (const command of commandsFor('step')) {
+      await runChannel(client, 'step', command, command, commandTimeoutMs(command));
+    }
     conn.end();
     emit('ok');
   };
@@ -1238,7 +1318,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
     const shell = await openShell(raw(conn), (view) => VRP_PROMPT.test('\n' + lastLineOf(view)));
     if (!(await guard(shell.waitPrompt(PROMPT_TIMEOUT_MS)))) throw new ExecFail('PROMPT_TIMEOUT');
     await runInShell(shell, 'screen-length 0 temporary', COMMAND_TIMEOUT_MS, null);
-    for (const command of exec.steps) {
+    for (const command of commandsFor('step')) {
       const { run } = await runShell(shell, 'step', command, COMMAND_TIMEOUT_MS, 'N');
       if (run.timedOut) {
         conn.destroy();
@@ -2070,7 +2150,7 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
         shell,
         'step',
         command,
-        COMMAND_TIMEOUT_MS,
+        commandTimeoutMs(command),
         'N',
         command,
         profile,
@@ -2097,8 +2177,8 @@ export async function runExec(h: ExecHelpers): Promise<Exit> {
   const readBsd = async () => {
     const conn = await connectFirst('');
     const client = raw(conn);
-    for (const command of exec.steps) {
-      const r = await runChannel(client, 'step', command);
+    for (const command of commandsFor('step')) {
+      const r = await runChannel(client, 'step', command, command, commandTimeoutMs(command));
       if (r.exitCode !== 0) {
         conn.destroy();
         emit('failed', {

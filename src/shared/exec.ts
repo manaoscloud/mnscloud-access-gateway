@@ -46,6 +46,10 @@ export interface ExecStepResult {
   output: string;
   truncated: boolean;
   ms: number;
+  /** A concise explanation of a refusal and the accepted form, when applicable. */
+  hint?: string;
+  /** Original command when the gateway executed a safer rewritten command. */
+  rewrittenFrom?: string;
 }
 
 export interface ExecResult {
@@ -347,6 +351,10 @@ export function validExecResult(value: unknown): value is ExecResult {
       !['system', 'step', 'verify', 'rollback'].includes(step.phase) ||
       !['allowed', 'blocked'].includes(step.verdict) ||
       (step.exitCode !== null && !Number.isInteger(step.exitCode))
+    ) return false;
+    if (
+      (step.hint !== undefined && (typeof step.hint !== 'string' || step.hint.length > 300)) ||
+      (step.rewrittenFrom !== undefined && typeof step.rewrittenFrom !== 'string')
     ) return false;
   }
   return new TextEncoder().encode(JSON.stringify(r)).length <= 1024 * 1024;

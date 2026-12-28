@@ -53,6 +53,14 @@
       "read"
     ],
     [
+      "/tool profile duration=10s",
+      "read"
+    ],
+    [
+      "/interface monitor-traffic ether1 duration=30",
+      "read"
+    ],
+    [
       "/ppp secret print",
       "secret_read"
     ],

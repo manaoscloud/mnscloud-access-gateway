@@ -10,12 +10,91 @@ const normalize = (command: string) => command.trim().replace(/\s+/g, ' ');
 
 const ROS_VERB_END = /^\/(?:[a-z0-9-]+ )*(print|export|monitor|get|ping|traceroute)(?: [^;]*)?$/;
 const ROS_SCRIPT_READ = /^:(?:put|len|typeof|tostr|tonum|toip|toarray|pick|time|resolve)\b/;
+const ROS_DURATION = /^(?:[1-9]\d*)(?:s)?$/;
+
+function durationOf(text: string): number | null {
+  const match = /(?:^| )duration=(\d+s?)(?: |$)/.exec(text);
+  return match ? Number(match[1].replace(/s$/, '')) : null;
+}
+
+/** A bounded RouterOS diagnostic command and its maximum duration, if it declares one. */
+export function rosCommandDuration(command: string): number | null {
+  const text = normalize(command);
+  if (/^\/interface monitor-traffic [^ ]+(?: |$)/.test(text)) return durationOf(text);
+  if (/^\/tool (?:torch|profile)(?: |$)/.test(text)) return durationOf(text);
+  return null;
+}
+
+function boundedDiagnosticProblem(text: string): string | null {
+  const monitor = /^\/interface monitor-traffic ([^ ]+)(?: (.*))?$/.exec(text);
+  if (monitor) {
+    const args = monitor[2] ?? '';
+    const tokens = args ? args.split(' ') : [];
+    if (
+      !tokens.length || !tokens.every((token) =>
+        token === 'once' || /^duration=\S+$/.test(token)
+      ) ||
+      !tokens.some((token) => token === 'once' || token.startsWith('duration='))
+    ) {
+      return 'monitor-traffic without once/duration (use once or duration≤30s)';
+    }
+    const durationMatch = /(?:^| )duration=(\S+)(?: |$)/.exec(text);
+    const duration = durationOf(text);
+    if (
+      durationMatch && (!ROS_DURATION.test(durationMatch[1]) || duration === null || duration > 30)
+    ) {
+      return 'monitor-traffic duration exceeds 30s';
+    }
+    return null;
+  }
+  const torch = /^\/tool torch(?: (.*))?$/.exec(text);
+  if (torch) {
+    const args = torch[1] ?? '';
+    const tokens = args ? args.split(' ') : [];
+    if (
+      !tokens.some((token) => /^interface=[A-Za-z0-9._:/-]+$/.test(token)) ||
+      !tokens.some((token) => /^duration=\S+$/.test(token)) ||
+      !tokens.every((token) =>
+        /^interface=[A-Za-z0-9._:/-]+$/.test(token) || /^duration=\S+$/.test(token)
+      )
+    ) {
+      return 'torch requires interface= and duration≤15s';
+    }
+    const durationMatch = /(?:^| )duration=(\S+)(?: |$)/.exec(text);
+    const duration = durationOf(text);
+    if (
+      !durationMatch || !ROS_DURATION.test(durationMatch[1]) || duration === null || duration > 15
+    ) {
+      return 'torch requires duration≤15s';
+    }
+    return null;
+  }
+  const profile = /^\/tool profile(?: (.*))?$/.exec(text);
+  if (profile) {
+    const tokens = profile[1] ? profile[1].split(' ') : [];
+    const durationMatch = /(?:^| )duration=(\S+)(?: |$)/.exec(text);
+    const duration = durationOf(text);
+    if (
+      !durationMatch || tokens.length !== 1 || !ROS_DURATION.test(durationMatch[1]) ||
+      duration === null || duration > 10
+    ) {
+      return 'profile requires duration≤10s';
+    }
+  }
+  return null;
+}
 
 /** RouterOS exec read: full read verbs only, no navigation, no nested commands, no chaining. */
 export function rosReadProblem(command: string, rule: string | null): string | null {
   const text = normalize(command);
   if (rule === 'ros-navigation') return 'navigation command';
   if (/[[;{}$]/.test(text)) return 'nested or chained command';
+  if (/^\/(?:interface monitor-traffic|tool (?:torch|profile))(?: |$)/.test(text)) {
+    const diagnosticProblem = boundedDiagnosticProblem(text);
+    if (diagnosticProblem) return diagnosticProblem;
+    if (/\b(?:follow|interval=|file=)/.test(text)) return 'writes a file or never ends';
+    return null;
+  }
   if (ROS_SCRIPT_READ.test(text)) return null;
   const m = ROS_VERB_END.exec(text);
   if (!m) return 'not a full read verb';

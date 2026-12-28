@@ -878,6 +878,71 @@ Deno.test('exec policy H1: reads that would write or act are refused', () => {
   assert(planAllowed('vrp', { steps: ['display version'] }));
 });
 
+Deno.test('exec policy RC1: bounded RouterOS diagnostics and secret rewrites', () => {
+  const allowed = [
+    '/interface monitor-traffic ether1 once',
+    '/interface monitor-traffic ether1 duration=30s',
+    '/tool torch interface=ether1 duration=15',
+    '/tool profile duration=10s',
+  ];
+  for (const command of allowed) {
+    assert(planAllowed('routeros', { steps: [command] }), `routeros read refused: ${command}`);
+  }
+  const refused = [
+    '/interface monitor-traffic ether1',
+    '/interface monitor-traffic ether1 duration=31',
+    '/interface monitor-traffic ether1 follow',
+    '/tool torch duration=5',
+    '/tool torch interface=ether1 duration=16s',
+    '/tool torch interface=ether1 duration=5 interval=1',
+    '/tool profile',
+    '/tool profile duration=11',
+    '/tool profile duration=5 file=x',
+    '/interface monitor-traffic ether1; /system reboot',
+    '/interface monitor-traffic ether[1] duration=5',
+    '/tool torch interface=ether$1 duration=5',
+    '/interface monitor-traffic ether 1 duration=5',
+  ];
+  for (const command of refused) {
+    assert(!planAllowed('routeros', { steps: [command] }), `routeros read allowed: ${command}`);
+  }
+
+  const rules = loadRules('routeros');
+  for (
+    const [original, expected] of [
+      [
+        '/ppp secret print',
+        '/ppp secret print proplist=name,service,profile,local-address,remote-address,caller-id,disabled,comment,last-logged-out',
+      ],
+      [
+        '/ppp secret print where disabled=no',
+        '/ppp secret print proplist=name,service,profile,local-address,remote-address,caller-id,disabled,comment,last-logged-out where disabled=no',
+      ],
+      [
+        '/ip hotspot user print',
+        '/ip hotspot user print proplist=name,server,profile,mac-address,address,disabled,comment',
+      ],
+      [
+        '/user-manager user print where group=helpdesk',
+        '/user-manager user print proplist=name,group,shared-users,disabled,comment where group=helpdesk',
+      ],
+    ] as const
+  ) {
+    const plan = planExec(payloadOf(ASSIGNMENT.connectionUUID, { steps: [original] }), rules, 'n3');
+    assertEquals(plan.blocked, false, original);
+    assertEquals(plan.items[0].command, expected);
+    assertEquals(plan.items[0].class, 'read');
+    assertEquals(plan.items[0].rule, 'ros-secret-lists-safe');
+    assertEquals(plan.items[0].rewrittenFrom, original);
+  }
+  const alreadySafe = planExec(
+    payloadOf(ASSIGNMENT.connectionUUID, { steps: ['/ppp secret print proplist=name'] }),
+    rules,
+    'n3',
+  );
+  assertEquals(alreadySafe.items[0].rewrittenFrom, undefined);
+});
+
 Deno.test('exec contract H1c/H3/M2: other dialect, control chars, help and time budget', () => {
   const id = ASSIGNMENT.connectionUUID;
   const make = (dialect: string, exec: Options) =>
