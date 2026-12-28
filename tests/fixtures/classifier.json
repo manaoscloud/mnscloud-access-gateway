@@ -53,7 +53,23 @@
       "read"
     ],
     [
+      "/tool profile duration=10s",
+      "read"
+    ],
+    [
+      "/interface monitor-traffic ether1 duration=30",
+      "read"
+    ],
+    [
       "/ppp secret print",
+      "secret_read"
+    ],
+    [
+      "/ppp secret export",
+      "secret_read"
+    ],
+    [
+      "/ppp secret get 0 password",
       "secret_read"
     ],
     [
@@ -70,6 +86,10 @@
     ],
     [
       "/user ssh-keys private print",
+      "secret_read"
+    ],
+    [
+      "/ip hotspot user export",
       "secret_read"
     ],
     [
