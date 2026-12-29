@@ -385,7 +385,7 @@ Exactly once per connection (also for refused and expired assignments).
 ```json
 {
   "state": "closed | failed | refused | expired",
-  "reason": "device_closed | browser_closed | idle_timeout | max_duration | output_limit | cancelled | gateway_shutdown | gateway_full | test_ok | exec_done | exec_payload_mismatch | exec_change_unsupported_transport | hostkey_mismatch | hostkey_rejected | auth_failed | credential_unavailable | connect_failed | tls_failed | protocol_error | protocol_refused | destination_refused | invalid_assignment | path_unsupported | connector_offline | mgmt_vpn_unavailable | connector_key_mismatch | connector_open_failed | not_allowed | api_refused | api_unavailable | connect_timeout | open_timeout | too_many_streams | tunnel_closed | ticket_expired | sandbox_failed | shell_refused | device_error | worker_failed",
+  "reason": "device_closed | browser_closed | idle_timeout | max_duration | output_limit | cancelled | gateway_shutdown | gateway_full | test_ok | exec_done | exec_payload_mismatch | exec_change_unsupported_transport | hostkey_mismatch | hostkey_rejected | auth_failed | credential_unavailable | connect_failed | connect_refused | host_unreachable | connection_reset | handshake_failed | tls_failed | protocol_error | protocol_refused | destination_refused | invalid_assignment | path_unsupported | connector_offline | mgmt_vpn_unavailable | connector_key_mismatch | connector_open_failed | not_allowed | api_refused | api_unavailable | connect_timeout | open_timeout | too_many_streams | tunnel_closed | ticket_expired | sandbox_failed | shell_refused | device_error | worker_failed",
   "bytesFromDevice": 0,
   "bytesToDevice": 0,
   "durationMs": 0,
@@ -406,6 +406,12 @@ Exactly once per connection (also for refused and expired assignments).
   }
 }
 ```
+
+Failures before SSH authentication carry a specific reason: `connect_refused` (the port refused the
+connection), `connect_timeout` (no answer, or the handshake timed out), `host_unreachable` (no route
+to the host or network), `connection_reset` (the remote closed or reset during the handshake) and
+`handshake_failed` (key-exchange, cipher, MAC or host-key algorithm mismatch, or a protocol error
+before authentication). `connect_failed` remains the fallback for any other pre-authentication error.
 
 `recording` and `facts` may be `null`. `facts` comes from "Testar acesso" (RouterOS API-SSL
 `/system/identity/print` and `/system/resource/print`; SSH test only proves login). `data`: ignored.

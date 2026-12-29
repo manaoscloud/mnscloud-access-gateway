@@ -28,6 +28,7 @@ import { winrmConsole, winrmExec, winrmTest } from './winrm_session.ts';
 import { DIALECTS, loadRules } from './rules.ts';
 import { OutputLimiter, TerminalSanitizer } from './terminal.ts';
 import { sshSigningKey } from './ssh_key.ts';
+import { classifyPreAuthError } from './ssh_errors.ts';
 
 // deno-lint-ignore no-explicit-any
 const { Client } = ssh2 as any;
@@ -350,12 +351,23 @@ async function routerOsTest(init: WorkerInit, h: Helpers): Promise<Exit> {
     const code = error instanceof RouterOsApiError ? error.code : 'connect_failed';
     return h.finish(
       'failed',
-      ['tls_failed', 'connect_failed', 'timeout'].includes(code)
-        ? (code === 'timeout' ? 'connect_failed' : code)
+      ROUTEROS_PASS_THROUGH.has(code)
+        ? code
+        : code === 'timeout'
+        ? 'connect_failed'
         : 'protocol_error',
     );
   }
 }
+
+const ROUTEROS_PASS_THROUGH = new Set([
+  'tls_failed',
+  'connect_failed',
+  'connect_refused',
+  'connect_timeout',
+  'host_unreachable',
+  'connection_reset',
+]);
 
 interface SshHelpers extends Helpers {
   mailbox: Mailbox;
@@ -525,10 +537,10 @@ function sshSession(init: WorkerInit, h: SshHelpers): Promise<Exit> {
       } else if (/host key|hostkey|verification/i.test(error.message) || hostKeyRefused) {
         end('refused', hostKeyReason);
       } else {
-        end('failed', authenticated ? 'device_error' : 'connect_failed');
+        end('failed', authenticated ? 'device_error' : classifyPreAuthError(error));
       }
     });
-    client.on('close', () => end('closed', authenticated ? 'device_closed' : 'connect_failed'));
+    client.on('close', () => end('closed', authenticated ? 'device_closed' : 'connection_reset'));
 
     let hostKeyRefused = false;
     let hostKeyReason = 'hostkey_mismatch';

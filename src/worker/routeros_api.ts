@@ -6,6 +6,7 @@
 
 import net from 'node:net';
 import tls from 'node:tls';
+import { classifyPreAuthError, isSocketErrorCode } from './ssh_errors.ts';
 
 export class RouterOsApiError extends Error {
   constructor(readonly code: string, message: string) {
@@ -273,11 +274,17 @@ export function connectApiSsl(
     });
     const timer = setTimeout(() => {
       socket.destroy();
-      reject(new RouterOsApiError('connect_failed', 'TLS connection timed out'));
+      reject(new RouterOsApiError('connect_timeout', 'TLS connection timed out'));
     }, timeoutMs);
     socket.once('error', (error: Error) => {
       clearTimeout(timer);
-      reject(new RouterOsApiError('tls_failed', error.message));
+      const code = (error as { code?: unknown }).code;
+      reject(
+        new RouterOsApiError(
+          isSocketErrorCode(code) ? classifyPreAuthError(error) : 'tls_failed',
+          error.message,
+        ),
+      );
     });
     socket.once('secureConnect', () => {
       clearTimeout(timer);
