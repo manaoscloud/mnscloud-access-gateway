@@ -367,6 +367,7 @@ const ROUTEROS_PASS_THROUGH = new Set([
   'connect_timeout',
   'host_unreachable',
   'connection_reset',
+  'handshake_failed',
 ]);
 
 interface SshHelpers extends Helpers {
