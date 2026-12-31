@@ -322,8 +322,10 @@ export function planExec(
         if (!allowed) hint = policyHint(readProblem(rules.dialect, command, c.rule), hint);
       } else if (c.class === 'destructive' || c.class === 'secret_read' || c.unknown) {
         allowed = false;
+        if (autonomous) rule = 'autonomous';
       } else if (disarmsRollback(rules.dialect, command, c.rule)) {
         allowed = false;
+        if (autonomous) rule = 'autonomous';
       } else if (changeGrammarProblem(rules.dialect, command) !== null) {
         // ios and junos: a flat, explicit grammar (no save, commit, reboot, shell or auth).
         allowed = false;
@@ -332,8 +334,13 @@ export function planExec(
         const decision = decide(level, c.class);
         allowed = decision === 'allow' || decision === 'confirm';
       }
-      // Autonomous runbook step: only read and write_low, never an unknown line.
-      if (allowed && autonomous && !(c.class === 'read' || c.class === 'write_low')) {
+      // Autonomous runbook steps are limited to read/write_low. Session autonomy additionally
+      // permits a known write_risky command only at N3; the vendor rollback is still mandatory
+      // in the payload parser before this function is reached.
+      const sessionAutonomous = autonomous && exec.autonomy === 'session';
+      const autonomousAllowed = c.class === 'read' || c.class === 'write_low' ||
+        (sessionAutonomous && c.class === 'write_risky' && level === 'n3');
+      if (autonomous && !autonomousAllowed) {
         allowed = false;
         rule = 'autonomous';
       }
