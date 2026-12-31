@@ -453,7 +453,8 @@ gateway never invents or edits a command: it classifies the list, runs it or ref
     "kind": "script | file | report_only",
     "line": "<=300 printable ASCII, no quotes, backslash, $, backtick, ; ? [ ] { } | & < >"
   },
-  "autonomous": "optional boolean, change only (runbooks); default false",
+  "autonomous": "optional boolean, change only; required true for autonomous execution",
+  "autonomy": "optional 'runbook' | 'session'; absent means 'runbook'",
   "sha256": "<hex sha256 of the canonical JSON>"
 }
 ```
@@ -469,15 +470,19 @@ gateway never invents or edits a command: it classifies the list, runs it or ref
   `steps.length * 30 + 60 <= rollbackSeconds` (every step may take 30 s and the rollback must still
   be armed when the last one ends). `rollbackSeconds` is 0..900 for
   a read (it is part of the hash).
-- `autonomous` (change only, ST-H runbooks): when `true`, every change step must classify `read`
-  or `write_low` and be known; anything else makes the request `blocked` (`EXEC_BLOCKED`, the
-  step carries `rule: "autonomous"` and verdict `blocked`) before anything connects. Rollback
-  steps keep the change policy. `true` on a `read` or `rotate` is refused; `false` is accepted and
-  means the same as absent.
-- `sha256` = hex SHA-256 of `JSON.stringify({kind, steps, verify, rollback, safeChange,
-  rollbackSeconds, backupName, changeLog})` (that key order; `changeLog` is `{kind, line}` or
-  `null`), with `"autonomous":true` appended as the LAST key only when `autonomous` is `true`, so a
-  payload without it keeps its hash. The gateway recomputes it in the controller and again in the worker. A mismatch (or any
+- `autonomous` (change only): when `true`, the gateway applies the autonomous policy before it
+  connects. With the default `autonomy: "runbook"`, every change step must classify `read` or
+  `write_low`. With `autonomy: "session"`, `read` and `write_low` retain the normal level policy,
+  while a known `write_risky` step is allowed only at N3. `pivot`, `destructive`, `secret_read`,
+  unknown commands, and commands that disarm rollback are refused with `rule: "autonomous"`.
+  Session autonomy requires a non-empty `verify` list, a matching vendor rollback dialect, and
+  the same backup/safe-mode protections as an approved change. Refusals are `EXEC_BLOCKED` before
+  anything connects. `true` on a `read` or `rotate` is refused; `false` is accepted and means the
+  same as absent.
+- `sha256` = hex SHA-256 of the canonical object in the displayed key order. Legacy payloads keep
+  the prior object and append `"autonomous":true` only when that flag is true. New payloads with
+  `autonomy` append `"autonomy":"runbook"` or `"autonomy":"session"` after the autonomous flag.
+  The gateway recomputes the hash in the controller and again in the worker. A mismatch (or any
   invalid payload) is refused before anything runs: `POST /exec-result` with status `failed` and
   `error.code` `EXEC_PAYLOAD_MISMATCH` (`EXEC_INVALID_ASSIGNMENT` otherwise), then `finish`
   `refused` with reason `exec_payload_mismatch` (`invalid_assignment`).
@@ -764,7 +769,9 @@ Sent once per exec connection by the controller (Agent identity, like `/events`)
   retry), `PROMPT_TIMEOUT`, `COMMAND_TIMEOUT`, `AUTH_FAILED`,
   `HOSTKEY_MISMATCH`, `HOSTKEY_REJECTED`, `CREDENTIAL_UNAVAILABLE`, `CONNECT_FAILED`,
   `EXEC_NO_RESULT`, `EXEC_INTERNAL`). `blocked`: `error.code` `EXEC_BLOCKED` (also an
-  `autonomous` change with a step that is not read/write_low, rule `autonomous`) or, for a
+  `autonomous` change with a step that is not allowed by the autonomy policy (in `runbook`,
+  only `read`/`write_low`; in `session`, known `write_risky` also requires N3), rule
+  `autonomous`) or, for a
   rotation, `CREDENTIAL_MISMATCH`; every blocked step carries its class/rule/verdict, `output`
   empty.
 - `system` steps are the gateway's own commands (backup, safe mode, `id -u`, arming, change log);

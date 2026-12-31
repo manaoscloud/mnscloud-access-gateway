@@ -46,6 +46,7 @@ function payloadOf(connectionUUID: string, options: Options): ExecPayload {
     backupName: options.backupName ?? null,
     changeLog: options.changeLog ?? null,
     ...(options.autonomous ? { autonomous: true } : {}),
+    ...(options.autonomy ? { autonomy: options.autonomy } : {}),
     ...(options.provision ? { provision: options.provision } : {}),
     sha256: '',
   };
@@ -1431,6 +1432,124 @@ Deno.test({
     assertEquals(low.result.status, 'applied');
     const unknown = await run('linux', { ...linuxChange(['nginx -t']), autonomous: true });
     assertEquals(unknown.result.status, 'blocked');
+  },
+});
+
+Deno.test('exec autonomous session: risky writes require N3 and explicit rollback verification', () => {
+  const rules = loadRules('routeros');
+  const risky = ['/ip firewall filter add chain=input action=drop comment=x'];
+  const payload = (verify = ['/ip address print']) =>
+    payloadOf(ASSIGNMENT.connectionUUID, {
+      ...rosChange(risky, verify),
+      autonomous: true,
+      autonomy: 'session',
+    });
+  assertEquals(planExec(payload(), rules, 'n2').items[0].rule, 'autonomous');
+  assertEquals(planExec(payload(), rules, 'n2').blocked, true);
+  assertEquals(planExec(payload(), rules, 'n3').blocked, false);
+  const parsed = parseAssignment({
+    ...ASSIGNMENT,
+    mode: 'exec',
+    ticket: null,
+    shellDialect: 'routeros',
+    exec: payload(),
+  });
+  assertEquals(parsed.exec?.autonomy, 'session');
+  assertEquals(parsed.exec?.autonomous, true);
+  assertThrows(
+    () =>
+      parseAssignment({
+        ...ASSIGNMENT,
+        mode: 'exec',
+        ticket: null,
+        shellDialect: 'routeros',
+        exec: payloadOf(ASSIGNMENT.connectionUUID, {
+          ...rosChange(['/system identity set name=x'], []),
+          autonomous: true,
+          autonomy: 'session',
+        }),
+      }),
+    /Invalid exec payload/,
+  );
+  const invalidSessionPatches: Partial<Options>[] = [
+    { verify: [] },
+    { safeChange: 'none' },
+    { safeChange: undefined },
+  ];
+  for (const patch of invalidSessionPatches) {
+    assertThrows(
+      () =>
+        parseAssignment({
+          ...ASSIGNMENT,
+          mode: 'exec',
+          ticket: null,
+          shellDialect: 'routeros',
+          exec: payloadOf(ASSIGNMENT.connectionUUID, {
+            ...rosChange(risky),
+            ...patch,
+            autonomous: true,
+            autonomy: 'session',
+          }),
+        }),
+      /Invalid exec payload/,
+    );
+  }
+});
+
+Deno.test('exec autonomous always blocks pivot, destructive, secret_read and rollback-disarming commands', () => {
+  const rules = loadRules('routeros');
+  const forbidden = [
+    ['/system ssh 192.0.2.1', 'pivot'],
+    ['/system reset-configuration no-defaults=yes', 'destructive'],
+    ['/ppp secret print', 'secret_read'],
+    ['/system scheduler add name=x on-event=foo', 'disarmsRollback'],
+  ] as const;
+  for (const autonomy of ['runbook', 'session'] as const) {
+    for (const [command, expectedClass] of forbidden) {
+      const planned = planExec(
+        payloadOf(ASSIGNMENT.connectionUUID, {
+          ...rosChange([command]),
+          autonomous: true,
+          autonomy,
+        }),
+        rules,
+        'n3',
+      );
+      assertEquals(planned.blocked, true);
+      assertEquals(planned.items[0].rule, 'autonomous');
+      if (expectedClass !== 'disarmsRollback') assertEquals(planned.items[0].class, expectedClass);
+    }
+  }
+});
+
+Deno.test({
+  name: 'exec autonomous session RouterOS: apply, verify rollback, and step rollback use safe mode',
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const autonomous = { autonomous: true, autonomy: 'session' as const };
+    const applied = await run('routeros', {
+      ...rosChange(['/system identity set name=lab']),
+      ...autonomous,
+    });
+    assertEquals(applied.result.status, 'applied');
+    assertEquals(applied.device.events, ['safe-taken', 'released']);
+
+    const verifyFailed = await run('routeros', {
+      ...rosChange(['/system identity set name=lab']),
+      ...autonomous,
+    }, { respond: () => ({ stdout: 'failure: gateway unreachable\n', code: null }) });
+    assertEquals(verifyFailed.result.status, 'rolled_back');
+    assertEquals(verifyFailed.result.error?.code, 'VERIFY_FAILED');
+    assertEquals(verifyFailed.device.events, ['safe-taken', 'reverted']);
+
+    const stepFailed = await run('routeros', {
+      ...rosChange(['/system identity set name=BAD']),
+      ...autonomous,
+    });
+    assertEquals(stepFailed.result.status, 'rolled_back');
+    assertEquals(stepFailed.result.error?.code, 'STEP_FAILED');
+    assertEquals(stepFailed.device.events, ['safe-taken', 'reverted']);
   },
 });
 

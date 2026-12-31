@@ -13,6 +13,7 @@ export type SafeChange =
   | 'commit_confirmed'
   | 'none';
 export type ChangeLogKind = 'script' | 'file' | 'report_only';
+export type ExecAutonomy = 'runbook' | 'session';
 
 export interface ExecPayload {
   kind: ExecKind;
@@ -29,6 +30,8 @@ export interface ExecPayload {
    * canonical JSON only when true, so payloads without it keep their hash.
    */
   autonomous?: boolean;
+  /** Autonomous execution policy. Absent means the legacy runbook behavior. */
+  autonomy?: ExecAutonomy;
   provision?: { username: string; level: 'n1' | 'n2' };
   sha256: string;
 }
@@ -96,6 +99,7 @@ const KEYS = [
   'backupName',
   'changeLog',
   'autonomous',
+  'autonomy',
   'provision',
   'sha256',
 ];
@@ -124,6 +128,7 @@ export function canonicalExec(p: ExecPayload): string {
     changeLog: p.changeLog ? { kind: p.changeLog.kind, line: p.changeLog.line } : null,
     // Appended last and only when true: ST-F payloads keep their sha256.
     ...(p.autonomous === true ? { autonomous: true } : {}),
+    ...(p.autonomy !== undefined ? { autonomy: p.autonomy } : {}),
     ...(p.provision
       ? { provision: { username: p.provision.username, level: p.provision.level } }
       : {}),
@@ -232,6 +237,12 @@ export function parseExecPayload(
   if (v.autonomous === true && kind !== 'change') {
     throw new ExecPayloadError('Invalid exec autonomous');
   }
+  if (v.autonomy !== undefined && v.autonomy !== 'runbook' && v.autonomy !== 'session') {
+    throw new ExecPayloadError('Invalid exec autonomy');
+  }
+  if (v.autonomy === 'session' && v.autonomous !== true) {
+    throw new ExecPayloadError('Invalid exec autonomy');
+  }
   const safeChange = v.safeChange as SafeChange;
   if (
     !Number.isInteger(v.rollbackSeconds) || (v.rollbackSeconds as number) < 0 ||
@@ -261,6 +272,13 @@ export function parseExecPayload(
       throw new ExecPayloadError('Invalid exec rollbackSeconds');
     }
     verify = commands(v.verify, 'verify', 1, kind === 'rotate' ? 5 : 10, dialect);
+    if (
+      v.autonomy === 'session' &&
+      (verify.length === 0 || safeChange === 'none' ||
+        !SAFE_FOR_DIALECT[dialect]?.includes(safeChange))
+    ) {
+      throw new ExecPayloadError('Invalid exec autonomy');
+    }
     if (kind === 'rotate') {
       // The gateway builds the rollback itself (RouterOS safe mode, VRP reboot, root-only script).
       if (!Array.isArray(v.rollback) || v.rollback.length) {
@@ -309,6 +327,7 @@ export function parseExecPayload(
     backupName,
     changeLog,
     ...(v.autonomous === true ? { autonomous: true } : {}),
+    ...(v.autonomy !== undefined ? { autonomy: v.autonomy as ExecAutonomy } : {}),
     ...(provision ? { provision } : {}),
     sha256: v.sha256,
   };
